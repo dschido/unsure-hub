@@ -391,7 +391,10 @@ static void wifi_start(void)
     strncpy((char *)wc.sta.ssid, g_cfg.wifi5_ssid, sizeof(wc.sta.ssid) - 1);
     strncpy((char *)wc.sta.password, g_cfg.wifi5_pass, sizeof(wc.sta.password) - 1);
     wc.sta.threshold.authmode = wc.sta.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    // a lost connection was retried via a full scan of every channel, which needs much more
+    // uninterrupted air time than 802.15.4 traffic leaves it -- stop at the first AP matching
+    // the SSID instead of visiting every channel
+    wc.sta.scan_method = WIFI_FAST_SCAN;
     wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     wc.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
     wc.sta.pmf_cfg.capable = true;
