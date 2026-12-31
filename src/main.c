@@ -199,7 +199,7 @@ static void start_154(void)
     ESP_ERROR_CHECK(esp_ieee802154_set_rx_when_idle(true));
     esp_ieee802154_set_channel(HUB_CHANNEL);
     esp_ieee802154_receive();
-    esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    esp_coex_preference_set(listening ? ESP_COEX_PREFER_BALANCE : ESP_COEX_PREFER_WIFI);
     ESP_LOGW(TAG, "802.15.4 started on ch %u PAN 0x%04x", HUB_CHANNEL, HUB_PAN);
     char t[48];
     snprintf(t, sizeof t, "802.15.4 on ch %u PAN 0x%04x", HUB_CHANNEL, HUB_PAN);
@@ -329,6 +329,7 @@ void hub_set_listening(bool on)
         esp_ieee802154_set_promiscuous(on);
         esp_ieee802154_receive();
     }
+    esp_coex_preference_set(on ? ESP_COEX_PREFER_BALANCE : ESP_COEX_PREFER_WIFI);
     g_cfg.listen = on;      // kept across restarts
     cfg_save();
     hub_log_str("listen ", on ? "on: nothing is sent" : "off: answering the flap");
@@ -633,15 +634,13 @@ static void hub_handle(const rxf_t *r)
         taskEXIT_CRITICAL(&cmd_mux);
 
         if (txlen > 0 && direct) {
-            // the flap's acknowledgement is then answered with 0x0a, as after any command
             txpkt[1] = hub_txseq++;
-            hub_tx(1, false, src, txpkt, txlen, false);    // no MAC ack request, as the official hub
+            hub_tx(1, false, src, txpkt, txlen, false);
             hub_log("online ", p, n);
             hub_log("txcmd ", txpkt, txlen);
             capture_note("txcmd ", txpkt, (size_t)txlen);
             if (!background) bridge_on_tx(false);
         } else if (txlen > 0) {
-            // Tell flap to stay awake (0x09), wait inside its ~200 ms RX window, then transmit
             reply_checkin(src, 0x09);
             hub_log("online ", p, n);
             vTaskDelay(pdMS_TO_TICKS(COMMAND_DELAY_MS));
@@ -659,8 +658,6 @@ static void hub_handle(const rxf_t *r)
         out[0] = 0x02;
         out[1] = hub_txseq++;
         out[2] = p[1];
-        // the official hub sends 0xff here, but copying its replies made the flap repeat
-        // the same report forever
         out[3] = 0;
         hub_tx(1, false, src, out, 4, false);
         hub_log("data ", p, n);

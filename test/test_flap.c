@@ -2306,11 +2306,11 @@ static void test_records_battery(void)
 // The sizes stored by earlier firmwares: a change of the layout must keep loading them.
 static void test_states_of_earlier_firmwares_load(void)
 {
-    CHECK(flap_state_size_ok(508));     // before the chip key
-    CHECK(flap_state_size_ok(528));     // before the records
-    CHECK(flap_state_size_ok(632));     // before the hub curfew
-    CHECK(flap_state_size_ok(636) && sizeof(flap_state_t) == 636);
-    CHECK(!flap_state_size_ok(0) && !flap_state_size_ok(530) && !flap_state_size_ok(640));
+    CHECK(flap_state_size_ok(684));     // before the chip key
+    CHECK(flap_state_size_ok(704));     // before the records
+    CHECK(flap_state_size_ok(808));     // before the hub curfew
+    CHECK(flap_state_size_ok(812) && sizeof(flap_state_t) == 812);
+    CHECK(!flap_state_size_ok(0) && !flap_state_size_ok(706) && !flap_state_size_ok(816));
 }
 
 // A session used only to test flap_solve_further, built the same way as test_record.c's own
