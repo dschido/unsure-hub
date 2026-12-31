@@ -121,6 +121,7 @@ static const char *hub_tag(listen_t *l, const mac_t *m)
     case 0x02: return "txack ";
     case 0x09: return "txwake ";     // stay awake, data pending
     case 0x0a: return "txsleep ";    // nothing to send
+    case 0x0e: return "txsession ";  // opens a new session: a counter and 16 random bytes
     case 0x14: return "txstart ";
     default: return "txunknown ";
     }

@@ -8,7 +8,8 @@
     --greenbg: #e7f7ed;
     --red: #d92d36;
     --redbg: #fdebed;
-    --line: #dfe6ee
+    --line: #dfe6ee;
+    --orange: #c46a00
 }
 
 * {
@@ -181,6 +182,14 @@ h1 {
     font-size: 1.7rem;
     font-weight: 800
 }
+
+.key-bytes { font-family: monospace; }
+/* origin of a key byte */
+.key-s { color: var(--blue); }       /* learnt from the frames of the session */
+.key-c { color: var(--green); }      /* from the command key */
+.key-d { color: var(--orange); }     /* from the deep key */
+.key-missing { opacity: .45; }       /* not known yet: the colour of what will give it */
+.key-unused { color: var(--muted); } /* no key has it */
 
 .muted {
     color: var(--muted)

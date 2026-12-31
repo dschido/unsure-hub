@@ -16,6 +16,7 @@
 #define REC_LIST_LEN     26      // a report holding one record of that memory
 #define REC_BARE_ACK_LEN 19      // a report which only acknowledges a command
 #define REC_PLACES       32      // chips the flap can hold, from place 1; place 0 is itself
+#define REC_SETTING      0x11    // type of a setting command and of its record
 #define REC_PASSAGE      0x13    // type of the record of a passage
 // types of the other records the official hub and the flap exchange (see "Records" and
 // "Pairing and deleting a pet" in docs/PROTOCOL.md)
@@ -26,7 +27,13 @@
 #define REC_LEARNT       0x16    // sent by the flap when a pet is added with its button
 #define REC_TIME_LEN     20      // the command above
 #define REC_TARGET_LEN   7       // chip number and chip type, or the flap itself
-#define REC_KEY_LEN      25      // keystream bytes of a setting command; 0..3 and 5 unused
+// The keystream of a session starts at byte 4 of a frame: bytes 0..3 (flag, sequence, session)
+// are in the clear. A key holds it from there, REC_KEY_AT(k, i) being the byte for frame byte i
+// (byte 5 is not enciphered either: its slot stays 0).
+#define REC_KEY_FIRST    4
+#define REC_KEY_LEN      25      // frame bytes the key of a setting command reaches, up to 24
+#define REC_KEY_BYTES    (REC_KEY_LEN - REC_KEY_FIRST)
+#define REC_KEY_AT(k, i) ((k)[(i) - REC_KEY_FIRST])
 
 // value of a setting of the flap (its lock) or of a chip (its access)
 #define REC_KEEP_IN      0x03
@@ -61,21 +68,22 @@ typedef struct {
     uint8_t valid;
     uint8_t hdr[2];             // session, as in the frames of the flap
     uint8_t raw5;               // byte 5, the same in every frame of the session
-    uint8_t k[REC_KEY_LEN];     // keystream
+    uint8_t k[REC_KEY_BYTES];   // keystream
     uint16_t number;            // of the latest setting command heard or sent
 } rec_key_t;
 
 // A key reaching further than a setting's, for a command captured on purpose (a curfew, say)
-// or a curfew record's entries jumped straight to (rec_jump_curfew_key): never saved, since a
-// session does not survive a reboot any better once this is known. 71 is the most either way
+// or a curfew record's entries jumped straight to (rec_jump_curfew_key), kept with the command
+// key of its session. 71 is the most either way
 // ever reaches: a curfew command is 59 bytes long (indices 4..58), and the entries of a report
 // sit at 35..70 -- nothing decoded by this hub goes any further than that.
 #define REC_DEEP_KEY_LEN 71
+#define REC_DEEP_KEY_BYTES (REC_DEEP_KEY_LEN - REC_KEY_FIRST)
 typedef struct {
     uint8_t valid;
     uint8_t hdr[2];
     uint8_t raw5;
-    uint8_t k[REC_DEEP_KEY_LEN];
+    uint8_t k[REC_DEEP_KEY_BYTES];
     uint8_t reach;              // bytes 4..reach-1 of k are known, contiguously from 4
     uint16_t number;
     // A curfew record's entries (rec_jump_curfew_key), known apart from reach: they lie well
@@ -85,6 +93,10 @@ typedef struct {
     uint8_t entries_at;
     uint8_t entries_known;      // bytes entries_at..entries_at+entries_known-1 of k are known
 } rec_deep_key_t;
+
+// Whether deep, of the session hdr, knows the keystream of frame byte i, directly or through its
+// entries.
+bool rec_deep_covers(const rec_deep_key_t *deep, const uint8_t hdr[2], size_t i);
 
 typedef struct {
     uint8_t target[REC_TARGET_LEN];
@@ -168,7 +180,7 @@ void rec_build_list_request(const rec_key_t *key, uint16_t number, int64_t utc, 
 // battery...): the data are the type, 00 and ff as for the memory.
 void rec_build_state_request(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t type,
                              uint8_t out[REC_REQUEST_LEN]);
-// The command acknowledging the record of that number and type, as rec_build_ack does for a setting.
+// The command acknowledging the record of that number and type.
 void rec_build_ack_of(const rec_key_t *key, uint16_t record, int64_t utc, uint8_t type, uint8_t out[REC_ACK_LEN]);
 // Re-stamps an already built frame (rec_build_list_request or rec_build_state_request) with a
 // different record number and time, recomputing the checksum that depends on them the same way
@@ -186,17 +198,16 @@ size_t rec_plain(const rec_key_t *key, const uint8_t *b, size_t n, uint8_t p[REC
 // its own type or length: for a command no other function here recognizes. Returns how many of
 // them are in p, 0 if the frame is not a command of the session.
 size_t rec_plain_command(const rec_key_t *key, const uint8_t *b, size_t n, uint8_t p[REC_KEY_LEN]);
-// The command acknowledging the record of a setting of that number.
-void rec_build_ack(const rec_key_t *key, uint16_t record, int64_t utc, uint8_t out[REC_ACK_LEN]);
 // The first answer to the request of that number: its acknowledgement, then the record of
 // place 0, of which the key only gives the number, stored in record.
 bool rec_read_answer(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t number, uint16_t *record);
-// Whether a report only acknowledges the setting command of that number: all the flap
-// answers to a setting which changes nothing.
-bool rec_read_ack(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t number);
-// The same for a command of another type, such as REC_TIME: the flap answers it with that
-// acknowledgement, which names the type of the command.
+// Whether a report only acknowledges the command of that number and type: all the flap
+// answers to a setting which changes nothing, or to a command such as REC_TIME.
 bool rec_read_ack_of(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t number, uint8_t type);
+// The curfew write's own acknowledgement: the 19-byte short ack above (listening mode), or a
+// longer, 30-byte report carrying the same fields (normal mode) -- see rec_read_curfew_write_ack
+// in record.c for how the two differ.
+bool rec_read_curfew_write_ack(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t number);
 // The type of the first record of a report, -1 if it cannot be read.
 int rec_report_type(const rec_key_t *key, const uint8_t *b, size_t n);
 // The direction of the passage a report starts with, its bytes 23..24: REC_WENT_OUT,
@@ -240,13 +251,13 @@ bool rec_curfew_entry_verified(const rec_key_t *key, const rec_deep_key_t *deep,
 // The curfew record of a report of the session (the answer to a state request of type
 // REC_CURFEW, 0x12), found by walking the report's records from byte 6 (each a length then a
 // type, the length counted from the type byte to the end of that record) until one of that
-// type turns up or k runs out. k is the keystream of the session as far as it is known, k_reach
-// how far (REC_KEY_LEN for a plain rec_key_t, further for a rec_deep_key_t from
+// type turns up or k runs out. k is the keystream of the session as far as it is known (from
+// frame byte 4, REC_KEY_AT), k_reach how far in frame bytes (REC_KEY_LEN for a plain rec_key_t, further for a rec_deep_key_t from
 // rec_solve_further): false if no curfew record was found within that reach, true and
 // entries_reach[N] set to how many of entry N's 9 bytes were decoded (0, or at least 2 for the
 // start, 6 for the start and the end, 9 for the state too) otherwise -- the command key alone
 // (REC_KEY_LEN) never reaches a report's entries at all, so entries_reach is all zero with it;
-// an entry's start_hour or end_hour, like rec_build_curfew's own, is only known mod 8.
+// an hour is whole once its fifth bit is reached (3 bytes of the start, 7 for the end), else only known mod 16.
 bool rec_read_curfew(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t n,
                       rec_curfew_entry_t entries[4], uint8_t entries_reach[4]);
 
@@ -291,6 +302,16 @@ int rec_jump_curfew_key(rec_deep_key_t *key, const rec_key_t *command_key, const
 // not that command for command_key's session.
 int rec_learn_curfew_write(rec_deep_key_t *key, const rec_key_t *command_key, const uint8_t *b, size_t n,
                            const rec_curfew_entry_t entries[4]);
+
+// Decodes a captured curfew write's own 4 entries and embedded time, for replaying it with a
+// fresh number instead of its own (always dropped as already seen once heard: flap_hear_command).
+// Stricter than rec_curfew_entry_verified: also needs +2 and +6 of each entry (the hour's top
+// bit) actually covered, since here it is read, not just known to come out real once
+// rec_build_curfew writes it. False if the header is not a curfew write of this key's session,
+// or any byte above is not within key's or deep's reach yet -- rebuilding from a partial decode
+// would otherwise send zero guesses for whichever entry was not actually known.
+bool rec_read_curfew_write(const rec_key_t *key, const rec_deep_key_t *deep, const uint8_t *b, size_t n,
+                           rec_curfew_entry_t entries[4], int64_t *utc);
 
 // The time as the flap writes it: little endian year-2000:6, month:4, day:5, hour:5,
 // minute:6, second:6, in UTC.

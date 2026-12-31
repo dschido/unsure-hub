@@ -24,6 +24,9 @@
             <p><strong>Flap clock :</strong> <span id="flap-clock">-</span></p>
             <p><strong>Command key :</strong> <span id="command-key">-</span></p>
         </div>
+        <p class="muted">Key bytes: <span class="key-s">session</span>
+            <span class="key-c">command key</span> <span class="key-d">deep key</span>,
+            faded when not known yet (<span class="key-unused">??</span> not used)</p>
         <p class="muted" id="capture-solved" hidden></p>
         <div class="section-title"><h3>Cat flap</h3></div>
         <div class="info-grid">
@@ -176,14 +179,14 @@
                     <input id="log-routine" maxlength="200" spellcheck="false" autocomplete="off"
                         placeholder="tags never kept, comma-separated"
                         aria-label="Tags the log never keeps, comma-separated"
-                        title="The routine cycle: online, checkin, mac-ack, txsleep.&#10;Frames: data, txcmd, txcmd-ack, txkey, resync, txack, txwake, beaconreq, flapack, raw, unknown.&#10;The hub itself: bridge, stacks, ver, keys, key-learned, key-recovered, listen, listen-hub, wire, report, chip, started.">
+                        title="The routine cycle: online, checkin, mac-ack, txsleep.&#10;Frames: data, txcmd, txcmd-ack, txkey, resync, txack, txwake, txsession, beaconreq, flapack, raw, unknown.&#10;The hub itself: bridge, stacks, ver, keys, key-learned, key-recovered, listen, listen-hub, wire, report, chip, started.">
                     <button type="button" class="btn btn-light btn-small" id="filter-log">Filter</button></p>
                 <pre id="log" class="log"></pre>
             </details>
 
             <details id="rawdump-section" open>
-                <summary>Raw dump (other hub)</summary>
-                <p class="muted">Every frame heard to or from the other hub, the last 100 kept. The tags in the
+                <summary>Raw dump</summary>
+                <p class="muted">Every frame heard to or from the other hub while listening, and those of this hub and the flap otherwise, the last 100 kept. The tags in the
                     field are dropped as they arrive, so they never take a slot; emptying it puts the default
                     list back.</p>
                 <p><button type="button" class="btn btn-light btn-small" id="save-rawdump">Save the dump</button>
@@ -191,7 +194,7 @@
                     <input id="rawdump-routine" maxlength="200" spellcheck="false" autocomplete="off"
                         placeholder="tags never kept, comma-separated"
                         aria-label="Tags the raw dump never keeps, comma-separated"
-                        title="Heard from the flap: online, beaconreq, ack, txcmd-ack, flapack, resync, data, start, assoc.&#10;Heard from a hub: txsleep, txack, txwake, txbeacon, txcmd, txkey, txstart, txassoc.&#10;Undecoded: mac-ack, raw, unknown.">
+                        title="Heard from the flap: online, beaconreq, ack, txcmd-ack, flapack, resync, data, start, assoc.&#10;Heard from a hub: txsleep, txack, txwake, txsession, txbeacon, txcmd, txkey, txstart, txassoc.&#10;Undecoded: mac-ack, raw, unknown.">
                     <button type="button" class="btn btn-light btn-small" id="filter-rawdump">Filter</button></p>
                 <pre id="rawdump" class="log"></pre>
             </details>

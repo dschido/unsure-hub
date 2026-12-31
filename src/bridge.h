@@ -44,8 +44,6 @@ void bridge_set_pet_location(int slot, int location);
 // failure is reported like that of an MQTT command.
 void bridge_set_lock(int mode);
 void bridge_set_curfew(bool on);
-// The other windows of the curfew of the hub, see flap_set_curfew_extra.
-void bridge_set_curfew_extra(const char *spec);
 // One curfew window, 0 = the first one, see flap_set_curfew_window.
 void bridge_set_curfew_window(int n, const char *text);
 // Sets the access of a pet (FLAP_ACCESS_*).
@@ -58,6 +56,13 @@ void bridge_remove_chip(int slot);
 void bridge_set_time(int offset_min);
 // Asks the flap for the state of a type (flap_request_state), for a test.
 void bridge_request_state(int type);
+// Opens a new SureNet session (hub_queue_new_session): throws away every byte of the command
+// and deep keys learnt for the current one.
+void bridge_request_new_session(void);
+// TEMP: see flap.h's flap_note_curfew_write_swept -- main.c's own checksum-byte sweep found an
+// acknowledgement the normal attempt never got, after it already gave up. sent is the 59-byte
+// frame as first queued, before the sweep's own correction.
+void bridge_note_curfew_write_swept(unsigned delta, const uint8_t *sent, size_t n);
 // Reads the flap's curfew memory and extends the deep key from entries, the times and on/off
 // state known some other way to be the real ones (flap_resolve_curfew_key).
 // The offset of the hub's local time to UTC now, in minutes.
@@ -74,6 +79,8 @@ void bridge_read_chips(void);
 void bridge_solve_further(void);
 
 void bridge_get_status(bridge_status_t *out);
+// Adds a string member, null if value is NULL or empty: for MQTT and the web page.
+void bridge_add_opt_string(cJSON *o, const char *key, const char *value);
 // A passage as published over MQTT and listed by the web page, which both leave out the
 // records without a chip. The caller frees it.
 cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p);

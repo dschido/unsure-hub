@@ -90,7 +90,7 @@ static flap_t make(bool preload, bool toggle)
         flap_session_t *s = &f.st.sessions[0];
         s->used = s->verified = true;
         memcpy(s->hdr, HDR, 2);
-        for (int i = 4; i < FLAP_KEY_LEN; i++) { s->k[i] = key(i); s->known |= 1u << i; }
+        for (int i = 4; i < FLAP_KEY_LEN; i++) { REC_KEY_AT(s->k, i) = key(i); s->known |= 1u << i; }
         f.st.active = 0;
         f.st.next_session = 1;
     }
@@ -176,12 +176,14 @@ static void test_learns_key_and_pushes_after_parity(void)
     send_movement(&f, 14, 25, 0x61, at(14, 25, 0), 0);
     flap_session_t *s = &f.st.sessions[f.st.active];
     const int learned[] = { 4, 5, 6, 7, 8, 9, 11, 12 };
-    for (int i = 0; i < 8; i++) CHECK((s->known & (1u << learned[i])) && s->k[learned[i]] == key(learned[i]));
+    for (int i = 0; i < 8; i++) {
+        CHECK((s->known & (1u << learned[i])) && REC_KEY_AT(s->k, learned[i]) == key(learned[i]));
+    }
     CHECK(!(s->known & (1u << 10)) && spy.keys == 0);
 
     uint8_t chk;
     send_lock_report(&f, FLAP_LOCK_KEEP_IN, at(14, 25, 10), 100, &chk);
-    CHECK(s->k[10] == key(10));
+    CHECK(REC_KEY_AT(s->k, 10) == key(10));
     CHECK(f.st.lock_mode == FLAP_LOCK_KEEP_IN);
     CHECK(!s->verified && spy.keys == 0);
 
@@ -216,9 +218,10 @@ static void test_relearns_corrupt_clock_key(void)
     s->verified = false;
     uint8_t chk;
     send_lock_report(&f, 0, at(14, 20, 0), 0, &chk);
-    s->k[11] ^= 0x40; s->k[12] ^= 0x40; s->k[10] = 0;
+    REC_KEY_AT(s->k, 11) ^= 0x40; REC_KEY_AT(s->k, 12) ^= 0x40; REC_KEY_AT(s->k, 10) = 0;
     send_movement(&f, 14, 25, 0x61, at(14, 25, 0), 10);
-    CHECK(s->k[11] == key(11) && s->k[12] == key(12) && s->k[10] == key(10) && !s->verified);
+    CHECK(REC_KEY_AT(s->k, 11) == key(11) && REC_KEY_AT(s->k, 12) == key(12) &&
+          REC_KEY_AT(s->k, 10) == key(10) && !s->verified);
 }
 
 static void test_resync_key(void)
@@ -1198,7 +1201,7 @@ static size_t setting_report(uint8_t *b, const rec_key_t *k, const uint8_t *targ
     b[0] = 0x01;
     b[1] = 7;
     memcpy(b + 2, k->hdr, 2);
-    for (size_t i = 4; i < sizeof plain; i++) b[i] = plain[i] ^ (i < REC_KEY_LEN ? k->k[i] : 0x5a);
+    for (size_t i = 4; i < sizeof plain; i++) b[i] = plain[i] ^ (i < REC_KEY_LEN ? REC_KEY_AT(k->k, i) : 0x5a);
     b[5] = k->raw5;
     return sizeof plain;
 }
@@ -1216,7 +1219,7 @@ static flap_t make_records(bool keyed)
         k->valid = 1;
         memcpy(k->hdr, HDR, 2);
         k->raw5 = 0x42;
-        for (int i = 0; i < REC_KEY_LEN; i++) k->k[i] = key(i);
+        for (int i = REC_KEY_FIRST; i < REC_KEY_LEN; i++) REC_KEY_AT(k->k, i) = key(i);
         k->number = 100;
     }
     flap_tick(&f, utc_at(UTC), 0);
@@ -1383,20 +1386,22 @@ static void test_records_curfew_other_windows(void)
 {
     flap_t f = make_records(true);
     f.st.hub_curfew = 1;
-    CHECK(flap_set_curfew_extra(&f, "12:00-13:30,,23:00-01:00"));
+    CHECK(flap_set_curfew_window(&f, 1, "12:00-13:30") && flap_set_curfew_window(&f, 3, "23:00-01:00"));
     CHECK(f.cfg.extra[0].on && !f.cfg.extra[1].on && f.cfg.extra[2].on && f.cfg_dirty);
     CHECK(flap_in_curfew(&f, clock_at(12, 30)) && !flap_in_curfew(&f, clock_at(13, 30)));
     CHECK(flap_in_curfew(&f, clock_at(23, 30)) && flap_in_curfew(&f, clock_at(0, 30)));
     CHECK(!flap_in_curfew(&f, clock_at(8, 0)));
+    // the text kept in the configuration, and back
     char text[48];
     flap_format_curfew_extra(&f.cfg, text, sizeof text);
     CHECK(!strcmp(text, "12:00-13:30,,23:00-01:00"));
-    // a text which is not windows changes nothing
-    CHECK(!flap_set_curfew_extra(&f, "12:00-13:30,x") && !flap_set_curfew_extra(&f, "1,2,3,4"));
-    CHECK(!flap_set_curfew_extra(&f, "12:00-13:30,,,"));
-    flap_format_curfew_extra(&f.cfg, text, sizeof text);
-    CHECK(!strcmp(text, "12:00-13:30,,23:00-01:00"));
-    CHECK(flap_set_curfew_extra(&f, ",,") && !flap_in_curfew(&f, clock_at(12, 30)));
+    CHECK(flap_parse_curfew_extra(text, &f.cfg) && f.cfg.extra[2].on);
+    // a text which is not windows is refused
+    flap_cfg_t probe = f.cfg;
+    CHECK(!flap_parse_curfew_extra("12:00-13:30,x", &probe) && !flap_parse_curfew_extra("1,2,3,4", &probe));
+    CHECK(!flap_parse_curfew_extra("12:00-13:30,,,", &probe));
+    CHECK(flap_set_curfew_window(&f, 1, "") && flap_set_curfew_window(&f, 3, "") &&
+          !flap_in_curfew(&f, clock_at(12, 30)));
     // one window at a time, the first being the main times
     CHECK(flap_set_curfew_window(&f, 0, "20:15-06:45") && f.cfg.fallback_lock_min == 20 * 60 + 15 &&
           f.cfg.fallback_unlock_min == 6 * 60 + 45);
@@ -1501,7 +1506,7 @@ static void check_background(const flap_t *f, uint8_t type, unsigned number, uin
     uint8_t p[REC_REQUEST_LEN], x = 0;
     CHECK(b[0] == 1 && (b[2] ^ 0x07) == k->hdr[0] && b[3] == k->hdr[1] && b[5] == k->raw5);
     for (int i = 4; i < REC_REQUEST_LEN; i++) {
-        p[i] = b[i] ^ k->k[i];
+        p[i] = b[i] ^ REC_KEY_AT(k->k, i);
         if (i != 5) x ^= p[i];
     }
     CHECK(x == 0xb9 && p[4] == 16 && p[6] == type && !p[7] && (unsigned)(p[8] | p[9] << 8) == number);
@@ -1518,7 +1523,7 @@ static void feed_report(flap_t *f, uint8_t *plain, size_t n, int64_t ms)
     b[0] = 0x01;
     b[1] = ++seq;
     memcpy(b + 2, k->hdr, 2);
-    for (size_t i = 4; i < n; i++) b[i] = plain[i] ^ (i < REC_KEY_LEN ? k->k[i] : 0x5a);
+    for (size_t i = 4; i < n; i++) b[i] = plain[i] ^ (i < REC_KEY_LEN ? REC_KEY_AT(k->k, i) : 0x5a);
     b[5] = k->raw5;
     flap_handle_frame(f, b, n, utc_at(UTC + ms / 1000), ms);
 }
@@ -1902,7 +1907,7 @@ static void test_set_time_with_an_offset(void)
     // the time of the record is at bytes 10 to 13 of the plain command
     uint8_t packed[4], plain[4];
     rec_pack_time(UTC - 35 * 60, packed);
-    for (int i = 0; i < 4; i++) plain[i] = spy.record[10 + i] ^ f.st.records.key.k[10 + i];
+    for (int i = 0; i < 4; i++) plain[i] = spy.record[10 + i] ^ REC_KEY_AT(f.st.records.key.k, 10 + i);
     CHECK(!memcmp(plain, packed, 4));
 }
 
@@ -1915,7 +1920,7 @@ static void test_state_request(void)
     CHECK(spy.backgrounds == 1 && f.probe.pending && f.probe.number == 101 && f.st.records.key.number == 101);
     // the type asked for, 00 and ff are the three bytes of data after the 14 of the record
     uint8_t plain[3];
-    for (int i = 0; i < 3; i++) plain[i] = spy.background[14 + i] ^ f.st.records.key.k[14 + i];
+    for (int i = 0; i < 3; i++) plain[i] = spy.background[14 + i] ^ REC_KEY_AT(f.st.records.key.k, 14 + i);
     CHECK(plain[0] == 0x0b && plain[1] == 0 && plain[2] == 0xff);
     // a second request waits for the first
     flap_request_state(&f, 0x0c, 0);
@@ -1968,8 +1973,8 @@ static void test_resolve_curfew_key(void)
     curfew_memory_report(entries, raw);
     flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 5), 5000);
     CHECK(!f.curfew_resolve.pending);
-    CHECK(f.deep.key.valid && f.deep.key.entries_at == 35 && f.deep.key.entries_known == 36);
-    CHECK(f.deep.key.reach == 35);    // the command key's, then the report's header
+    CHECK(f.st.records.deep.valid && f.st.records.deep.entries_at == 35 && f.st.records.deep.entries_known == 36);
+    CHECK(f.st.records.deep.reach == 35);    // the command key's, then the report's header
     CHECK(strstr(f.curfew_resolve.status, "36"));
     // read straight back with the key just extended
     CHECK(f.curfew_read.got);
@@ -2223,7 +2228,7 @@ static void test_records_second_passage_of_a_report_is_not_read(void)
     const rec_key_t *k = &f.st.records.key;
     uint8_t p[69] = { [4] = 67, [6] = 30, [7] = REC_PASSAGE, [37] = 30, [38] = REC_PASSAGE };
     memcpy(b + 2, k->hdr, 2);
-    for (int i = 4; i < 69; i++) b[i] = p[i] ^ (i < REC_KEY_LEN ? k->k[i] : 0x5a);
+    for (int i = 4; i < 69; i++) b[i] = p[i] ^ (i < REC_KEY_LEN ? REC_KEY_AT(k->k, i) : 0x5a);
     flap_handle_frame(&f, b, sizeof b, utc_at(UTC), 0);
     CHECK(f.passage_id == 2 && f.passages[0].dir_read && !f.passages[1].dir_read);
     CHECK(flap_passage_dir(&f, &f.passages[1]) == -1);
@@ -2303,14 +2308,54 @@ static void test_records_battery(void)
     CHECK(g.st.battery.valid && flap_battery_pct(&g) == 50);
 }
 
-// The sizes stored by earlier firmwares: a change of the layout must keep loading them.
-static void test_states_of_earlier_firmwares_load(void)
+// Only a state of the current layout is loaded, told by its size; with none, the state is empty.
+static void test_only_the_current_state_loads(void)
 {
-    CHECK(flap_state_size_ok(684));     // before the chip key
-    CHECK(flap_state_size_ok(704));     // before the records
-    CHECK(flap_state_size_ok(808));     // before the hub curfew
-    CHECK(flap_state_size_ok(812) && sizeof(flap_state_t) == 812);
-    CHECK(!flap_state_size_ok(0) && !flap_state_size_ok(706) && !flap_state_size_ok(816));
+    CHECK(flap_state_size_ok(sizeof(flap_state_t)));
+    CHECK(!flap_state_size_ok(0) && !flap_state_size_ok(812) && !flap_state_size_ok(sizeof(flap_state_t) + 4));
+    flap_cfg_t cfg = { 0 };
+    flap_state_t saved = { .active = 3, .lock_mode = FLAP_LOCK_UNLOCKED };
+    flap_t f;
+    flap_init(&f, &cfg, &OPS, &saved);
+    CHECK(f.st.active == 3 && f.st.lock_mode == FLAP_LOCK_UNLOCKED);
+    flap_init(&f, &cfg, &OPS, NULL);
+    CHECK(f.st.active == -1 && f.st.lock_mode == FLAP_LOCK_UNKNOWN);
+}
+
+// A request waits for an answer of the session of its key: once the flap is in another, it stops
+// waiting and tells why, instead of failing a minute later with no answer.
+static void test_request_dropped_when_the_session_changes(void)
+{
+    flap_t f = make_records(true);
+    f.utc = UTC;
+    rec_curfew_entry_t entries[4] = { { 0 } };
+    flap_resolve_curfew_key(&f, entries, 0);
+    CHECK(f.probe.pending && f.curfew_resolve.pending);
+    flap_tick(&f, utc_at(UTC + 1), 1000);
+    CHECK(f.probe.pending && f.curfew_resolve.pending);    // same session: still waited for
+    f.st.sessions[f.st.active].hdr[0] ^= 1;                // the flap now is in another one
+    flap_tick(&f, utc_at(UTC + 5), 5000);
+    CHECK(!f.probe.pending && !f.curfew_resolve.pending);
+    CHECK(strstr(f.curfew_resolve.status, "session changed"));
+}
+
+// The deep key is kept with the command key of its session, across a restart.
+static void test_deep_key_is_saved(void)
+{
+    flap_t f = make_records(true);
+    rec_deep_key_t *deep = &f.st.records.deep;
+    deep->valid = 1;
+    memcpy(deep->hdr, HDR, 2);
+    deep->reach = 40;
+    deep->entries_at = 50;
+    deep->entries_known = 12;
+    REC_KEY_AT(deep->k, 39) = 0x5a;
+    REC_KEY_AT(deep->k, 60) = 0xa5;
+    flap_t g;
+    flap_init(&g, &f.cfg, &OPS, &f.st);
+    CHECK(rec_deep_covers(&g.st.records.deep, HDR, 39) && REC_KEY_AT(g.st.records.deep.k, 39) == 0x5a);
+    CHECK(rec_deep_covers(&g.st.records.deep, HDR, 60) && REC_KEY_AT(g.st.records.deep.k, 60) == 0xa5);
+    CHECK(!rec_deep_covers(&g.st.records.deep, HDR, 45));
 }
 
 // A session used only to test flap_solve_further, built the same way as test_record.c's own
@@ -2372,7 +2417,7 @@ static void test_solve_further_from_a_capture(void)
     frames[2].at = at + 7;
 
     CHECK(flap_solve_further(&f, frames, 3));
-    CHECK(f.deep.key.valid && f.deep.type == REC_CURFEW);
+    CHECK(f.st.records.deep.valid && f.deep.type == REC_CURFEW);
     CHECK(strstr(f.deep.status, "byte 57"));
 
     // the hub's own ordinary traffic (acknowledging some other report, polling the flap's
@@ -2402,7 +2447,7 @@ static void test_solve_further_from_a_capture(void)
     noisy[6].at = at + 7;
     flap_t f2 = { 0 };
     CHECK(flap_solve_further(&f2, noisy, 7));
-    CHECK(f2.deep.key.valid && f2.deep.type == REC_CURFEW);
+    CHECK(f2.st.records.deep.valid && f2.deep.type == REC_CURFEW);
 }
 
 // A report may run on with another record besides the one answering the command, as real
@@ -2449,7 +2494,7 @@ static void test_solve_further_accepts_a_longer_report(void)
     frames[2].at = at + 7;
 
     CHECK(flap_solve_further(&f, frames, 3));
-    CHECK(f.deep.key.valid && f.deep.type == REC_CURFEW);
+    CHECK(f.st.records.deep.valid && f.deep.type == REC_CURFEW);
 }
 
 static void test_solve_further_needs_the_whole_triplet(void)
@@ -2461,7 +2506,7 @@ static void test_solve_further_needs_the_whole_triplet(void)
     strcpy(frames[1].tag, "data");
     frames[1].len = 60;
     CHECK(!flap_solve_further(&f, frames, 2));
-    CHECK(frames[0].len && !f.deep.key.valid && f.deep.status[0]);
+    CHECK(frames[0].len && !f.st.records.deep.valid && f.deep.status[0]);
 }
 
 static void test_garbage_frames_are_safe(void)
@@ -2607,7 +2652,9 @@ int main(void)
     test_records_second_passage_of_a_report_is_not_read();
     test_records_second_record_without_chip_is_learnt_from_two_pets();
     test_records_battery();
-    test_states_of_earlier_firmwares_load();
+    test_only_the_current_state_loads();
+    test_deep_key_is_saved();
+    test_request_dropped_when_the_session_changes();
     test_solve_further_from_a_capture();
     test_solve_further_accepts_a_longer_report();
     test_solve_further_needs_the_whole_triplet();

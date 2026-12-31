@@ -18,6 +18,7 @@
 #define FLAP_MAX_SESSIONS    8
 #define FLAP_NAME_LEN        32
 #define FLAP_KEY_LEN         27
+#define FLAP_KEY_BYTES       (FLAP_KEY_LEN - REC_KEY_FIRST)
 #define FLAP_DEDUP_SLOTS     32
 #define FLAP_CMD_TIMEOUT_MS  30000
 #define FLAP_CURFEW_RETRY_MS 60000     // after a lock change of the curfew which failed
@@ -27,11 +28,6 @@
 #define FLAP_LIST_STEP_MS    45000     // longest wait for the next record
 #define FLAP_LIST_RETRY_MS   600000    // after a reading which got no answer
 #define FLAP_LIST_TRIES      3
-// bumped for FLAP_MAX_SESSIONS 4 -> 8: sessions[] sits before every other field, so this
-// shifts the whole saved layout rather than just growing it at the end -- flap_state_size_ok's
-// size check alone would already reject an old blob, but the version bump is this codebase's
-// usual signal for an incompatible layout
-#define FLAP_STATE_VERSION   3
 // long reports (38, 69... bytes): see "Long reports" in docs/PROTOCOL.md
 #define FLAP_LONG_RECORDS    2      // records decoded in one report
 #define FLAP_CHIP_LEN        6
@@ -93,7 +89,7 @@ typedef struct {
     uint16_t fallback_unlock_min;               // (flap_set_curfew_times)
     struct {                                    // more windows, like the four of the official hub:
         uint16_t lock_min, unlock_min;          // the hub applies them with the first one, to a
-        bool on;                                // flap using records (flap_set_curfew_extra)
+        bool on;                                // flap using records (flap_set_curfew_window)
     } extra[FLAP_CURFEW_EXTRA];
     uint8_t numbers[FLAP_MAX_PETS][FLAP_CHIP_LEN];    // chip number of each slot, see flap_parse_chips
     uint8_t numbered;                           // bit slot-1 set = the slot has a chip number
@@ -122,7 +118,7 @@ typedef struct {
     bool has_chk12;
     uint8_t chk12;
     uint8_t hdr[2];
-    uint8_t k[FLAP_KEY_LEN];
+    uint8_t k[FLAP_KEY_BYTES];    // REC_KEY_AT(k, i), from frame byte 4
     uint32_t known;         // bit i set = k[i] known
     uint32_t hours;         // bit h set = k[11] observed matching at hour h
 } flap_session_t;
@@ -174,7 +170,6 @@ typedef struct {
 
 // Everything that survives a reboot.
 typedef struct {
-    uint32_t version;
     flap_session_t sessions[FLAP_MAX_SESSIONS];
     uint8_t next_session;
     int8_t active;          // index in sessions, -1 = none
@@ -199,6 +194,7 @@ typedef struct {
     flap_chip_key_t chip_key;   // states saved before it existed end here
     struct {
         rec_key_t key;                          // to send settings to a flap using records
+        rec_deep_key_t deep;                    // the same session's key further, from a capture or a curfew read
         flap_access_t chips[FLAP_MAX_PETS];
     } records;                  // states saved before it existed end here
     uint8_t hub_curfew;         // the hub applies the curfew times to a flap using records
@@ -222,7 +218,7 @@ typedef struct {
     bool (*send_record)(void *ctx, const uint8_t *frame, size_t n, bool background, bool readonly);
     // Keeps the radio side's copy of the command key current, for listen_frame's re-stamping
     // (rec_refresh_number). Called every tick; k and number are undefined when valid is false.
-    void (*sync_key)(void *ctx, const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid);
+    void (*sync_key)(void *ctx, const uint8_t k[REC_KEY_BYTES], uint16_t number, bool valid);
     void (*log)(void *ctx, const char *msg);
 } flap_ops_t;
 
@@ -256,9 +252,8 @@ typedef struct {
     bool cfg_dirty;         // names, chip numbers or curfew times of cfg changed: to be saved
     rec_learn_t learn;      // the change heard through another hub, to learn its key
     rec_key_t partial;      // key for decoding logs only (rec_partial_key): never saved or used to send
-    struct {                    // a key reaching further than a setting's, from a capture
-        rec_deep_key_t key;     // (capture.h); never saved, no better than any session key is
-        uint8_t type;           // the command type decoded, if key.valid
+    struct {                    // what was learnt of a key reaching further than a setting's
+        uint8_t type;           // the command type decoded from a capture (capture.h), 0 if none
         char status[80];        // for the user, "" before the first attempt
     } deep;
     struct {                    // a session's first report, kept until a key for it is known
@@ -304,6 +299,11 @@ typedef struct {
     } list;
     struct {                    // setting the time of a flap using records
         bool pending;           // the command `number` is in flight
+        bool queued;            // another command was in the way: retried once it clears (flap_tick) --
+        // also how a curfew write's own acknowledgement (hear_curfew_write_ack) asks for one, on
+        // the check-in after it, to rule out the flap's own clock having drifted when later
+        // reading the curfew back to confirm it (see the curfew-windows-vs-wall-clock caveat in
+        // docs/PROTOCOL.md): a plain flap_set_time(f, now_ms, 0), no offset
         uint16_t number;
         int64_t deadline_ms;
         char status[48];        // for the user, "" before the first one
@@ -357,10 +357,10 @@ typedef struct {
     } record_clock;
 } flap_t;
 
-// Whether a stored state of this many bytes can be loaded, that of an earlier firmware
-// included: its missing end is then zero.
+// Whether a stored state of this many bytes is of the current layout, the only one which can be
+// loaded: any other is dropped, the key of the flap with it.
 bool flap_state_size_ok(size_t size);
-// saved may be NULL (or of another version): start from an empty state.
+// saved may be NULL: start from an empty state.
 void flap_init(flap_t *f, const flap_cfg_t *cfg, const flap_ops_t *ops, const flap_state_t *saved);
 // Push the active session key to the radio, if it is complete and verified.
 void flap_sync_key(flap_t *f);
@@ -379,6 +379,13 @@ void flap_hear_command(flap_t *f, const uint8_t *b, size_t n, flap_time_t t);
 void flap_note_session_open(flap_t *f, const uint8_t *b, size_t n);
 // Sends an arbitrary frame as-is (the listening page's debug replay): no status tracked.
 void flap_replay_frame(flap_t *f, const uint8_t *frame, size_t n);
+// Replays a captured curfew write with its own entries (decoded, not guessed) but a fresh
+// number, and the hub's own current time if fresh_time -- to tell, when a plain
+// flap_replay_frame of the same bytes is dropped as already seen, whether the number alone
+// explains it (this then gets through) from the other candidates it would not fix (timing, a
+// stale embedded time, a MAC-level duplicate). False, nothing sent, if the deep key does not
+// yet cover all four entries (rec_read_curfew_write).
+bool flap_replay_curfew_fresh(flap_t *f, const uint8_t *frame, size_t n, bool fresh_time);
 // A readonly request's record number, re-stamped (rec_refresh_number) and sent by the radio
 // side while listening: kept here too, so sync_key's next number does not regress to what was
 // current before that refresh, and a retry a few check-ins later does not repeat one already spent.
@@ -423,6 +430,12 @@ void flap_resolve_curfew_key(flap_t *f, const rec_curfew_entry_t entries[4], int
 // unverified one is still sent, with a guessed byte there, same as rec_build_curfew's own).
 // Nothing of its own kept; curfew_write.status reports it.
 void flap_write_curfew_memory(flap_t *f, const rec_curfew_entry_t entries[4], int64_t now_ms);
+// TEMP: marks the curfew write in flight as accepted, the same way a genuine acknowledgement
+// does (hear_curfew_write_ack), but from one recognised elsewhere once the normal attempt
+// already gave up -- main.c's own checksum-byte sweep. sent is the 59-byte frame as first sent
+// (before the sweep's correction), so this can also relearn the deep key's own checksum-byte
+// entry (rec_learn_curfew_write) -- the usual way, not by caching delta for next time.
+void flap_note_curfew_write_swept(flap_t *f, unsigned delta, const uint8_t *sent, size_t n);
 // Writes wanted as soon as a session's key reaches all four windows: reads the curfew again in
 // each new session, with the entries of the last flap_resolve_curfew_key (what the flap holds),
 // for up to ten minutes, and gives up if the reading disagrees with them. Progress and outcome
@@ -430,7 +443,6 @@ void flap_write_curfew_memory(flap_t *f, const rec_curfew_entry_t entries[4], in
 void flap_write_curfew_chained(flap_t *f, const rec_curfew_entry_t wanted[4], int64_t now_ms);
 // Reports such a command that cannot be sent at all.
 void flap_refuse_time(flap_t *f, const char *reason);
-void flap_refuse_curfew_write(flap_t *f, const char *reason);
 // Reports such a reading that cannot be started at all.
 void flap_refuse_chips(flap_t *f, const char *reason);
 // Turns the curfew on or off. A flap using records is not told about it: the hub keeps it
@@ -511,9 +523,8 @@ void flap_curfew_window(const flap_t *f, uint16_t *lock_min, uint16_t *unlock_mi
 void flap_set_curfew_times(flap_t *f, uint16_t lock_min, uint16_t unlock_min);
 // The other windows of the curfew of the hub, "HH:MM-HH:MM,HH:MM-HH:MM,HH:MM-HH:MM": an empty
 // entry is a window not used. The hub keeps the flap in whenever the time is in the first window
-// or in one of these. False, and nothing changed, if the text is not that.
-bool flap_set_curfew_extra(flap_t *f, const char *spec);
-// The same text for the windows of cfg, and the reverse for a text which is kept.
+// or in one of these. Below: that text for the windows of cfg, and the reverse (false if the
+// text is not that).
 void flap_format_curfew_extra(const flap_cfg_t *cfg, char *out, size_t size);
 bool flap_parse_curfew_extra(const char *spec, flap_cfg_t *cfg);
 // One window by number, 0 = the first one (the times of flap_set_curfew_times), 1 to 3 = the

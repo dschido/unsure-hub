@@ -30,6 +30,7 @@
 #include "mdns.h"
 #include "nvs_flash.h"
 #include "hub_config.h"
+#include "record.h"
 
 #define OTA_UDP_PORT       3232
 #define CMD_FLASH          0
@@ -50,16 +51,11 @@ typedef struct {
     char nonce[65];
 } invite_t;
 
-static void to_hex(const uint8_t *in, size_t n, char *out)
-{
-    for (size_t i = 0; i < n; i++) snprintf(out + 2 * i, 3, "%02x", in[i]);
-}
-
 static bool sha256_hex(const char *text, char out[65])
 {
     uint8_t digest[32];
     if (mbedtls_sha256((const unsigned char *)text, strlen(text), digest, 0) != 0) return false;
-    to_hex(digest, sizeof digest, out);
+    rec_to_hex(digest, sizeof digest, out);
     return true;
 }
 
@@ -72,7 +68,7 @@ static bool response_matches(const char *password, const char *nonce, const char
     if (mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, (const unsigned char *)hash, 64,
                                       (const unsigned char *)salt, strlen(salt),
                                       PBKDF2_ITERATIONS, sizeof key, key) != 0) return false;
-    to_hex(key, sizeof key, key_hex);
+    rec_to_hex(key, sizeof key, key_hex);
     snprintf(challenge, sizeof challenge, "%s:%.64s:%.64s", key_hex, nonce, cnonce);
     if (!sha256_hex(challenge, expected)) return false;
     uint8_t diff = 0;   // constant time
@@ -91,17 +87,14 @@ static bool send_text(int s, const char *text)
     return true;
 }
 
-// Receives the image and writes it to the other application partition.
-// Returns NULL once the new firmware is selected for the next boot, else the reason.
-static const char *receive_image(int s, const invite_t *inv)
+// Writes a block received at that offset into ctx.
+typedef esp_err_t (*write_t)(void *ctx, unsigned at, const void *data, size_t size);
+
+// Receives the file of the invitation block by block, acknowledging each one, and hands it to
+// write. Returns NULL once all of it is written and its MD5 agrees, else the reason.
+static const char *receive_file(int s, const invite_t *inv, write_t write, void *ctx, const char *write_error)
 {
     static uint8_t buf[1460];
-    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
-    if (!part || inv->size == 0 || inv->size > part->size) return "ERROR: image does not fit";
-    esp_ota_handle_t h = 0;
-    // sequential writes: no long erase before the first block, espota would time out
-    if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h) != ESP_OK) return "ERROR: cannot start the update";
-
     mbedtls_md5_context md5;
     mbedtls_md5_init(&md5);
     mbedtls_md5_starts(&md5);
@@ -112,8 +105,8 @@ static const char *receive_image(int s, const invite_t *inv)
         int n = recv(s, buf, want, 0);
         if (n <= 0) {
             error = "ERROR: transfer interrupted";
-        } else if (esp_ota_write(h, buf, (size_t)n) != ESP_OK) {
-            error = "ERROR: flash write failed (wrong image?)";
+        } else if (write(ctx, got, buf, (size_t)n) != ESP_OK) {
+            error = write_error;
         } else {
             mbedtls_md5_update(&md5, buf, (size_t)n);
             got += (unsigned)n;
@@ -126,8 +119,31 @@ static const char *receive_image(int s, const invite_t *inv)
     char digest_hex[33];
     mbedtls_md5_finish(&md5, digest);
     mbedtls_md5_free(&md5);
-    to_hex(digest, sizeof digest, digest_hex);
+    rec_to_hex(digest, sizeof digest, digest_hex);
     if (!error && strcasecmp(digest_hex, inv->md5) != 0) error = "ERROR: MD5 mismatch";
+    return error;
+}
+
+static esp_err_t write_app(void *ctx, unsigned at, const void *data, size_t size)
+{
+    return esp_ota_write(*(esp_ota_handle_t *)ctx, data, size);
+}
+
+static esp_err_t write_fs(void *ctx, unsigned at, const void *data, size_t size)
+{
+    return esp_partition_write(ctx, at, data, size);
+}
+
+// Receives the image and writes it to the other application partition.
+// Returns NULL once the new firmware is selected for the next boot, else the reason.
+static const char *receive_image(int s, const invite_t *inv)
+{
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part || inv->size == 0 || inv->size > part->size) return "ERROR: image does not fit";
+    esp_ota_handle_t h = 0;
+    // sequential writes: no long erase before the first block, espota would time out
+    if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h) != ESP_OK) return "ERROR: cannot start the update";
+    const char *error = receive_file(s, inv, write_app, &h, "ERROR: flash write failed (wrong image?)");
     if (error) {
         esp_ota_abort(h);
         return error;
@@ -147,39 +163,11 @@ static const char *receive_image(int s, const invite_t *inv)
 // a plain partition write (esp_partition_*), not esp_ota_*: this is data, not an application.
 static const char *receive_fs_image(int s, const invite_t *inv)
 {
-    static uint8_t buf[1460];
     const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS,
                                                             "storage");
     if (!part || inv->size == 0 || inv->size > part->size) return "ERROR: image does not fit";
     if (esp_partition_erase_range(part, 0, part->size) != ESP_OK) return "ERROR: cannot erase the partition";
-
-    mbedtls_md5_context md5;
-    mbedtls_md5_init(&md5);
-    mbedtls_md5_starts(&md5);
-    const char *error = NULL;
-    unsigned got = 0;
-    while (!error && got < inv->size) {
-        size_t want = inv->size - got < sizeof buf ? inv->size - got : sizeof buf;
-        int n = recv(s, buf, want, 0);
-        if (n <= 0) {
-            error = "ERROR: transfer interrupted";
-        } else if (esp_partition_write(part, got, buf, (size_t)n) != ESP_OK) {
-            error = "ERROR: flash write failed";
-        } else {
-            mbedtls_md5_update(&md5, buf, (size_t)n);
-            got += (unsigned)n;
-            char ack[12];
-            snprintf(ack, sizeof ack, "%d", n);
-            if (!send_text(s, ack)) error = "ERROR: transfer interrupted";
-        }
-    }
-    uint8_t digest[16];
-    char digest_hex[33];
-    mbedtls_md5_finish(&md5, digest);
-    mbedtls_md5_free(&md5);
-    to_hex(digest, sizeof digest, digest_hex);
-    if (!error && strcasecmp(digest_hex, inv->md5) != 0) error = "ERROR: MD5 mismatch";
-    return error;
+    return receive_file(s, inv, write_fs, (void *)part, "ERROR: flash write failed");
 }
 
 // Receives a request to erase the settings: RESET_TEXT, whatever the case and the spaces or
@@ -279,7 +267,7 @@ static void ota_task(void *arg)
             }
             uint8_t random[32];
             esp_fill_random(random, sizeof random);
-            to_hex(random, sizeof random, next.nonce);
+            rec_to_hex(random, sizeof random, next.nonce);
             inv = next;
             waiting_auth = true;
             snprintf(msg, sizeof msg, "AUTH %s", inv.nonce);

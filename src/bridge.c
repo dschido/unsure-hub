@@ -35,9 +35,10 @@ static const char *TAG = "bridge";
 typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
                MSG_PASSAGE_DIR, MSG_ADD_PET, MSG_SET_LOCATION,
                MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
-               MSG_READ_CHIPS, MSG_SET_TIME, MSG_REMOVE_CHIP, MSG_CURFEW_EXTRA, MSG_CURFEW_WINDOW, MSG_REQUEST_STATE,
+               MSG_READ_CHIPS, MSG_SET_TIME, MSG_REMOVE_CHIP, MSG_CURFEW_WINDOW, MSG_REQUEST_STATE,
                MSG_SOLVE_FURTHER, MSG_RESOLVE_CURFEW_KEY, MSG_WRITE_CURFEW_MEMORY, MSG_NUMBER_USED,
-               MSG_SESSION_OPEN, MSG_REPLAY_FRAME, MSG_WRITE_CURFEW_CHAIN } msg_type_t;
+               MSG_SESSION_OPEN, MSG_REPLAY_FRAME, MSG_WRITE_CURFEW_CHAIN, MSG_NEW_SESSION,
+               MSG_CURFEW_WRITE_SWEPT } msg_type_t;
 
 typedef struct {
     uint8_t type;
@@ -123,7 +124,7 @@ static void publish_json(const char *subtopic, cJSON *json, bool retain)
     cJSON_Delete(json);
 }
 
-static void add_opt_str(cJSON *o, const char *key, const char *value)
+void bridge_add_opt_string(cJSON *o, const char *key, const char *value)
 {
     if (value && value[0]) cJSON_AddStringToObject(o, key, value);
     else cJSON_AddNullToObject(o, key);
@@ -175,7 +176,7 @@ static void push_pet(int slot)
                     !strcmp(ev->time, s_flap.st.since[slot - 1]);
     cJSON *a = cJSON_CreateObject();
     cJSON_AddNumberToObject(a, "slot", slot);
-    add_opt_str(a, "since", s_flap.st.since[slot - 1]);
+    bridge_add_opt_string(a, "since", s_flap.st.since[slot - 1]);
     cJSON_AddStringToObject(a, "friendly_name", name);
     cJSON_AddBoolToObject(a, "inferred", inferred);
     cJSON_AddStringToObject(a, "icon", s_flap.st.location[slot - 1] == FLAP_LOC_INSIDE ? "mdi:cat" : "mdi:tree");
@@ -194,7 +195,7 @@ static cJSON *event_json(void)
     cJSON_AddStringToObject(o, "direction", flap_dir_name(ev->dir));
     cJSON_AddStringToObject(o, "flap_time", ev->flap_time);
     cJSON_AddBoolToObject(o, "inferred", ev->inferred);
-    add_opt_str(o, "time", ev->time);
+    bridge_add_opt_string(o, "time", ev->time);
     return o;
 }
 
@@ -220,17 +221,17 @@ cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
     if (slot) flap_pet_name(f, slot, name, sizeof name);
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "id", p->id);
-    add_opt_str(o, "time", p->time);
+    bridge_add_opt_string(o, "time", p->time);
     cJSON_AddNumberToObject(o, "record", p->pos + 1);
     cJSON_AddStringToObject(o, "chip", chip);
     cJSON_AddStringToObject(o, "code", code);
     cJSON_AddNumberToObject(o, "slot", slot);
-    add_opt_str(o, "pet", name);
-    add_opt_str(o, "direction", dir < 0 ? NULL : flap_dir_name(dir));
+    bridge_add_opt_string(o, "pet", name);
+    bridge_add_opt_string(o, "direction", dir < 0 ? NULL : flap_dir_name(dir));
     uint8_t number[FLAP_CHIP_LEN];
     char text[FLAP_CHIP_TEXT] = "";
     if (flap_passage_number(f, p, number)) flap_format_chip(number, text);
-    add_opt_str(o, "chip_number", text);
+    bridge_add_opt_string(o, "chip_number", text);
     return o;
 }
 
@@ -273,8 +274,8 @@ static void push_battery(void)
     cJSON_AddNumberToObject(a, "battery_pct", pct);
     // the raw reading of a register-based flap
     if (!s_flap.st.battery_mv) cJSON_AddNumberToObject(a, "adc", s_flap.st.battery.adc);
-    add_opt_str(a, "flap_clock", s_flap.st.battery.clock);
-    add_opt_str(a, "updated", s_flap.st.battery.time);
+    bridge_add_opt_string(a, "flap_clock", s_flap.st.battery.clock);
+    bridge_add_opt_string(a, "updated", s_flap.st.battery.time);
     publish_json("battery/attrs", a, true);
 }
 
@@ -637,7 +638,7 @@ static void op_command_failed(void *ctx, const char *target, const char *reason)
     struct tm tm;
     char t[9] = "";
     if (local_now(&tm)) strftime(t, sizeof t, "%H:%M:%S", &tm);
-    add_opt_str(o, "time", t);
+    bridge_add_opt_string(o, "time", t);
     publish_json("command_failed", o, false);
 }
 
@@ -656,7 +657,7 @@ static bool op_send_record(void *ctx, const uint8_t *frame, size_t n, bool backg
     return hub_queue_record(frame, n, background, readonly);
 }
 
-static void op_sync_key(void *ctx, const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid)
+static void op_sync_key(void *ctx, const uint8_t k[REC_KEY_BYTES], uint16_t number, bool valid)
 {
     hub_sync_key(k, number, valid);
 }
@@ -811,14 +812,6 @@ void bridge_set_curfew_times(uint16_t lock_min, uint16_t unlock_min, bool write)
     post(MSG_CURFEW_TIMES, times, sizeof times);
 }
 
-void bridge_set_curfew_extra(const char *spec)
-{
-    char data[sizeof(((msg_t *)0)->data)];
-    size_t n = strnlen(spec, sizeof data - 1);
-    memcpy(data, spec, n);
-    post(MSG_CURFEW_EXTRA, data, n);
-}
-
 void bridge_set_curfew_window(int n, const char *text)
 {
     uint8_t data[sizeof(((msg_t *)0)->data)];
@@ -873,6 +866,20 @@ void bridge_request_state(int type)
     post(MSG_REQUEST_STATE, &data, 1);
 }
 
+void bridge_request_new_session(void)
+{
+    post(MSG_NEW_SESSION, NULL, 0);
+}
+
+void bridge_note_curfew_write_swept(unsigned delta, const uint8_t *sent, size_t n)
+{
+    if (n > sizeof ((msg_t *)0)->data - 1) return;
+    uint8_t buf[sizeof ((msg_t *)0)->data];
+    buf[0] = (uint8_t)delta;
+    memcpy(buf + 1, sent, n);
+    post(MSG_CURFEW_WRITE_SWEPT, buf, n + 1);
+}
+
 int bridge_utc_offset_min(void)
 {
     time_t now = time(NULL);
@@ -908,25 +915,26 @@ static void decode_curfew_entries(rec_curfew_entry_t entries[4], const uint8_t d
     }
 }
 
-void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4])
+static void post_curfew_entries(msg_type_t type, const rec_curfew_entry_t entries[4])
 {
     uint8_t data[20];
     encode_curfew_entries(data, entries);
-    post(MSG_RESOLVE_CURFEW_KEY, data, sizeof data);
+    post(type, data, sizeof data);
+}
+
+void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4])
+{
+    post_curfew_entries(MSG_RESOLVE_CURFEW_KEY, entries);
 }
 
 void bridge_write_curfew_memory(const rec_curfew_entry_t entries[4])
 {
-    uint8_t data[20];
-    encode_curfew_entries(data, entries);
-    post(MSG_WRITE_CURFEW_MEMORY, data, sizeof data);
+    post_curfew_entries(MSG_WRITE_CURFEW_MEMORY, entries);
 }
 
 void bridge_write_curfew_chain(const rec_curfew_entry_t entries[4])
 {
-    uint8_t data[20];
-    encode_curfew_entries(data, entries);
-    post(MSG_WRITE_CURFEW_CHAIN, data, sizeof data);
+    post_curfew_entries(MSG_WRITE_CURFEW_CHAIN, entries);
 }
 
 void bridge_set_pet_access(int slot, int access)
@@ -1134,6 +1142,12 @@ static void bridge_task(void *arg)
             case MSG_READ_CHIPS:
                 flap_read_chips(&s_flap, now_ms());
                 break;
+            case MSG_NEW_SESSION:
+                hub_queue_new_session();
+                break;
+            case MSG_CURFEW_WRITE_SWEPT:
+                if (m.len >= 1) flap_note_curfew_write_swept(&s_flap, m.data[0], m.data + 1, m.len - 1);
+                break;
             case MSG_SOLVE_FURTHER: {
                 capture_frame_t frames[CAPTURE_FRAMES];
                 bool armed;
@@ -1199,13 +1213,6 @@ static void bridge_task(void *arg)
                 memcpy(times, m.data, sizeof times);
                 flap_set_curfew_times(&s_flap, times[0], times[1]);
                 if (times[2]) flap_write_curfew(&s_flap, now_ms());
-                break;
-            }
-            case MSG_CURFEW_EXTRA: {
-                char spec[sizeof m.data + 1];
-                memcpy(spec, m.data, m.len);
-                spec[m.len] = '\0';
-                flap_set_curfew_extra(&s_flap, spec);
                 break;
             }
             case MSG_CURFEW_WINDOW: {

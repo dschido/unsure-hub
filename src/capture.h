@@ -32,8 +32,6 @@ typedef struct {
 
 // Starts a capture, clearing any frames of a previous one.
 void capture_arm(capture_t *c);
-// Clears a capture and stops it.
-void capture_clear(capture_t *c);
 // Keeps a frame if a capture is armed and there is room. Only a command of a hub ("txcmd") and
 // a report of the flap ("data") are kept, the acknowledgement of a report being itself a
 // command, sent the same way: the rest is the noise of the check-in cycle, repeating every few

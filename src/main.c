@@ -31,6 +31,7 @@
 #include "esp_task_wdt.h"
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
+#include "esp_random.h"
 
 #include "bridge.h"
 #include "debug_log.h"
@@ -109,7 +110,7 @@ static uint8_t hub_dsn_seen;
 // Set by the embedded bridge (flap.c) once verified.
 static portMUX_TYPE cmd_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t sess_hdr[2] = { 0x00, 0x00 };
-static uint8_t sess_k[12]  = { 0 };
+static uint8_t sess_k[8]   = { 0 };    // keystream of frame bytes 4..11 (REC_KEY_AT)
 static uint8_t sess_chk12  = 0x00;
 static bool sess_valid = false;
 
@@ -131,6 +132,22 @@ static bool cmd_readonly = false;
 // answers its own, or the flap never gets to send what was actually asked for
 static bool cmd_listen_waiting_ack = false;
 static bool cmd_listen_waiting_data = false;
+// TEMP: a checksum-byte sweep for a curfew write (59 bytes), kicked in only once its own normal
+// retries (hub_queue_record, readonly) are exhausted with no answer at all. seal() (record.c)
+// needs some XOR correction on the checksum byte that this night's notes found specific to each
+// session -- rather than guess it, this resends the exact same content with every correction in
+// turn until one is genuinely acknowledged, or all 255 are tried. Entirely independent of flap.c's
+// own curfew_write bookkeeping, which has already given up by the time this starts.
+static uint8_t sweep_cmd[59];
+static int sweep_cmd_len = 0;
+static bool sweep_active = false;
+static unsigned sweep_delta = 0;
+static uint8_t sweep_seq = 0;
+// TEMP: the delta the sweep last found, kept by session header (txpkt[2..3]) so the next curfew
+// write in the same session applies it straight away instead of sweeping all over again.
+static bool sweep_cached_valid = false;
+static uint8_t sweep_cached_hdr[2] = { 0, 0 };
+static uint8_t sweep_cached_delta = 0;
 static int64_t cmd_listen_deadline_us = 0;    // either flag above is stale past this: ignored,
                                                // so a lost frame cannot misfire on some later,
                                                // unrelated exchange of the other hub's own
@@ -288,11 +305,6 @@ void hub_get_address(uint8_t out[8])
     memcpy(out, hub_mac, 8);
 }
 
-void hub_default_address(uint8_t out[8])
-{
-    cfg_default_address(out);
-}
-
 void hub_set_address(const uint8_t addr[8])
 {
     memcpy(hub_mac, addr, 8);
@@ -407,12 +419,32 @@ static void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 }
 
+// False before SNTP has set the clock (bridge.c's own local_now uses the same check): time(NULL)
+// answers right away regardless, with whatever default date the RTC starts at (1970, typically),
+// which a capture must never record as the frame's real time -- solve()/solve_head() (record.c)
+// would derive a key byte from that bogus date and poison it for the rest of the session.
+static bool clock_synced(void)
+{
+    struct tm tm;
+    time_t now = time(NULL);
+    localtime_r(&now, &tm);
+    return tm.tm_year + 1900 >= 2024;
+}
+
 static void hub_log(const char *ev, const uint8_t *p, int n)
 {
     char hex[DEBUG_LOG_TEXT];
     if (n > (int)(sizeof hex - 1) / 2) n = (int)(sizeof hex - 1) / 2;
     rec_to_hex(p, (size_t)n, hex);
     hub_log_str(ev, hex);
+    // the dump keeps this hub's own exchange too; while listening, listen_frame feeds it
+    if (!listening && n > 0) {
+        bool ours = !strncmp(ev, "tx", 2) && strncmp(ev, "txcmd-ack", 9);
+        int64_t now_s = (int64_t)time(NULL);    // a lock: not inside a critical section
+        taskENTER_CRITICAL(&heard_mux);
+        rawdump_add(&rawdump, ev, ours ? 'H' : 'F', p, (size_t)n, now_s, g_cfg.rawdump_routine);
+        taskEXIT_CRITICAL(&heard_mux);
+    }
 }
 
 // Feeds a capture armed on the listening page (capture.h) from this hub's own commands too, not
@@ -420,6 +452,7 @@ static void hub_log(const char *ev, const uint8_t *p, int n)
 // (a curfew, say) needs the same three frames captured whole to solve its deep key.
 static void capture_note(const char *tag, const uint8_t *b, size_t n)
 {
+    if (!clock_synced()) return;    // see clock_synced()
     int64_t now_s = (int64_t)time(NULL);    // a lock: not inside a critical section
     taskENTER_CRITICAL(&heard_mux);
     capture_add(&capture, tag, b, n, now_s);
@@ -446,7 +479,7 @@ void hub_set_key(const uint8_t hdr[2], const uint8_t k4_11[8], uint8_t chk12)
     taskENTER_CRITICAL(&cmd_mux);
     sess_hdr[0] = hdr[0];
     sess_hdr[1] = hdr[1];
-    memcpy(sess_k + 4, k4_11, 8);
+    memcpy(sess_k, k4_11, sizeof sess_k);
     sess_chk12 = chk12;
     sess_valid = true;
     taskEXIT_CRITICAL(&cmd_mux);
@@ -461,7 +494,7 @@ void hub_clear_key(void)
     taskEXIT_CRITICAL(&cmd_mux);
 }
 
-void hub_sync_key(const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid)
+void hub_sync_key(const uint8_t k[REC_KEY_BYTES], uint16_t number, bool valid)
 {
     taskENTER_CRITICAL(&cmd_mux);
     if (valid) memcpy(snap_key.k, k, sizeof snap_key.k);
@@ -482,13 +515,13 @@ static bool queue_writereg1(uint16_t reg, uint8_t val)
     pkt[1]  = 0x00;                       // stamped with hub_txseq++ at TX time
     pkt[2]  = sess_hdr[0];
     pkt[3]  = sess_hdr[1];
-    pkt[4]  = 10 ^ sess_k[4];             // len - 2 = 10
-    pkt[5]  = 0x02 ^ sess_k[5];           // opcode: write register
-    pkt[6]  = (uint8_t)(reg >> 8) ^ sess_k[6];
-    pkt[7]  = (uint8_t)(reg & 0xff) ^ sess_k[7];
-    pkt[8]  = 0x00 ^ sess_k[8];
-    pkt[9]  = 0x01 ^ sess_k[9];           // rlen = 1
-    pkt[10] = val ^ sess_k[10];
+    pkt[4]  = 10 ^ REC_KEY_AT(sess_k, 4);             // len - 2 = 10
+    pkt[5]  = 0x02 ^ REC_KEY_AT(sess_k, 5);           // opcode: write register
+    pkt[6]  = (uint8_t)(reg >> 8) ^ REC_KEY_AT(sess_k, 6);
+    pkt[7]  = (uint8_t)(reg & 0xff) ^ REC_KEY_AT(sess_k, 7);
+    pkt[8]  = 0x00 ^ REC_KEY_AT(sess_k, 8);
+    pkt[9]  = 0x01 ^ REC_KEY_AT(sess_k, 9);           // rlen = 1
+    pkt[10] = val ^ REC_KEY_AT(sess_k, 10);
     uint8_t x = sess_chk12;
     for (int i = 4; i <= 10; i++) x ^= pkt[i];
     pkt[11] = x;                          // preserves XOR(pkt[4..11]) == sess_chk12
@@ -514,6 +547,27 @@ bool hub_queue_write(uint16_t reg, uint8_t value)
     bool busy = cmd_retries > 0;
     taskEXIT_CRITICAL(&cmd_mux);
     return !busy && queue_writereg1(reg, value);
+}
+
+bool hub_queue_new_session(void)
+{
+    uint8_t pkt[18] = { 0x0e, 1 };    // the official hub's own 0x0e always carries 01 here
+    for (int i = 0; i < 16; i++) pkt[2 + i] = (uint8_t)esp_random();
+    taskENTER_CRITICAL(&cmd_mux);
+    bool busy = listening || cmd_retries > 0;
+    if (!busy) {
+        memcpy(cmd_buf, pkt, sizeof pkt);
+        cmd_len = sizeof pkt;
+        cmd_retries = 3;
+        cmd_waiting_ack = false;
+        // no MAC ack requested: the flap's own 03 answer (docs/PROTOCOL.md) already is one,
+        // same as for a record command (hub_queue_record)
+        cmd_direct = true;
+        cmd_background = false;
+    }
+    taskEXIT_CRITICAL(&cmd_mux);
+    if (!busy) hub_log("cmd-queued ", pkt, sizeof pkt);
+    return !busy;
 }
 
 bool hub_queue_record(const uint8_t *frame, size_t n, bool background, bool readonly)
@@ -630,11 +684,42 @@ static void hub_handle(const rxf_t *r)
             background = cmd_background;
             cmd_retries--;
             cmd_waiting_ack = true;
+            // TEMP: remember a curfew write's content while it is tried the normal way, so the
+            // sweep below can take over with the exact same bytes if it never gets an answer
+            if (txlen == 59) {
+                memcpy(sweep_cmd, cmd_buf, 59);
+                sweep_cmd_len = 59;
+                sweep_active = false;
+                sweep_delta = 0;
+                // the sweep already found this session's correction: no need to sweep again
+                if (sweep_cached_valid && sweep_cached_hdr[0] == txpkt[2] && sweep_cached_hdr[1] == txpkt[3]) {
+                    txpkt[58] ^= sweep_cached_delta;
+                }
+            }
+        } else if (sweep_cmd_len == 59) {
+            // the normal attempt just gave up (cmd_len back to 0): take over with the next
+            // checksum-byte correction, skipping 0 (delta tried and already failed)
+            if (!sweep_active) { sweep_active = true; sweep_delta = 1; }
+            if (sweep_delta < 256) {
+                memcpy(txpkt, sweep_cmd, 59);
+                txpkt[58] ^= (uint8_t)sweep_delta;
+                txlen = 59;
+                direct = true;
+            } else {
+                sweep_cmd_len = 0;    // exhausted: give up quietly
+            }
         }
         taskEXIT_CRITICAL(&cmd_mux);
 
         if (txlen > 0 && direct) {
-            txpkt[1] = hub_txseq++;
+            // 0x0e (opens a session) carries a fixed 01 there, not this hub's own sequence
+            // (docs/PROTOCOL.md): every other command does use hub_txseq.
+            if (txpkt[0] != 0x0e) txpkt[1] = hub_txseq++;
+            if (sweep_active && txlen == 59) {
+                sweep_seq = txpkt[1];
+                ESP_LOGW("SWEEP", "curfew write check byte delta %02x", sweep_delta);
+                sweep_delta++;
+            }
             hub_tx(1, false, src, txpkt, txlen, false);
             hub_log("online ", p, n);
             hub_log("txcmd ", txpkt, txlen);
@@ -644,7 +729,7 @@ static void hub_handle(const rxf_t *r)
             reply_checkin(src, 0x09);
             hub_log("online ", p, n);
             vTaskDelay(pdMS_TO_TICKS(COMMAND_DELAY_MS));
-            txpkt[1] = hub_txseq++;
+            if (txpkt[0] != 0x0e) txpkt[1] = hub_txseq++;
             hub_tx(1, true, src, txpkt, txlen, false);
             hub_log("txcmd ", txpkt, txlen);
             capture_note("txcmd ", txpkt, (size_t)txlen);
@@ -666,15 +751,41 @@ static void hub_handle(const rxf_t *r)
         bridge_on_frame(p, n);
     } else if (p[0] == 0x02 && n > 2) { // Flap MiWi ACK
         dev_online = true;
-        bool was_waiting = false, background = false;
+        bool was_waiting = false, background = false, sweep_found = false;
+        unsigned sweep_found_delta = 0;
+        uint8_t sweep_found_cmd[59];
         taskENTER_CRITICAL(&cmd_mux);
         if (cmd_waiting_ack) {
             was_waiting = true;
             background = cmd_background;
             cmd_waiting_ack = false;
             cmd_retries = 0;
+            // TEMP: a MAC-level ack alone proves nothing (the flap still acks any frame it gets,
+            // right or wrong) -- only hear_curfew_write_ack's own real acceptance should stop
+            // this, and it already clears curfew_write.pending on its own; nothing to do here.
+        }
+        // TEMP: p[2] names the sequence of our own frame this acks (main.c's own 02 <our seq>
+        // <acked seq> 00 above is the same shape) -- a match against the sweep's last-sent frame
+        // is the real stop condition, since the sweep bypasses cmd_waiting_ack entirely.
+        if (sweep_active && n > 2 && p[2] == sweep_seq) {
+            sweep_found = true;
+            sweep_found_delta = sweep_delta - 1;
+            memcpy(sweep_found_cmd, sweep_cmd, sizeof sweep_found_cmd);
+            // keep it for the next curfew write of this same session: see the dequeue above
+            sweep_cached_valid = true;
+            sweep_cached_hdr[0] = sweep_cmd[2];
+            sweep_cached_hdr[1] = sweep_cmd[3];
+            sweep_cached_delta = (uint8_t)sweep_found_delta;
+            sweep_active = false;
+            sweep_cmd_len = 0;
         }
         taskEXIT_CRITICAL(&cmd_mux);
+        // ESP_LOGW takes a lock of its own (vprintf): never inside a critical section, same
+        // reason as clock_synced() above -- log it out here instead, now it is safe to.
+        if (sweep_found) {
+            ESP_LOGW("SWEEP", "curfew write acknowledged with delta %02x", sweep_found_delta);
+            bridge_note_curfew_write_swept(sweep_found_delta, sweep_found_cmd, sizeof sweep_found_cmd);
+        }
         out[0] = was_waiting ? 0x0a : ((p[2] & 1) ? 0x09 : 0x0a);
         out[1] = hub_txseq++;
         out[2] = dev_ctr;
@@ -685,6 +796,15 @@ static void hub_handle(const rxf_t *r)
     } else if (p[0] == 0x0a && n > 1) {
         dev_ctr = p[1];
         hub_log("resync ", p, n);
+    } else if (p[0] == 0x03 && n > 1) {
+        // the flap's own answer to 0x0e (docs/PROTOCOL.md): "03 <flap seq> 01 00", it now uses
+        // a new session, whose key this hub does not have -- everything learnt for the old one
+        // (command key, deep key) must be learnt again from scratch.
+        dev_ctr = p[1];
+        taskENTER_CRITICAL(&cmd_mux);
+        if (cmd_waiting_ack) { cmd_waiting_ack = false; cmd_retries = 0; }
+        taskEXIT_CRITICAL(&cmd_mux);
+        hub_log("newsession ", p, n);
     } else {
         hub_log("unknown ", p, n);
     }
@@ -728,6 +848,9 @@ static void listen_frame(const rxf_t *r)
                  f.payload[2]);
         hub_log_str("checkin ", line);
     }
+    // clock_synced() takes a lock of its own (time()/localtime_r()): never inside a critical
+    // section, same reason now_s above is read before entering one.
+    bool synced = clock_synced();
     taskENTER_CRITICAL(&heard_mux);
     // the flap's own reports carry the session unmodified: losing it (a new one, or the first
     // seen since listening started) means whatever the capture already holds is of a session
@@ -742,12 +865,20 @@ static void listen_frame(const rxf_t *r)
         // drops frames of another session by itself)
         if (!capture.armed) capture_arm(&capture);
     }
-    capture_add(&capture, f.tag, f.payload, f.len, now_s);
+    if (synced) capture_add(&capture, f.tag, f.payload, f.len, now_s);    // see clock_synced()
     // as heard: nothing decrypts a payload in place here, so this is the untouched one
     rawdump_add(&rawdump, f.tag, f.from == LISTEN_HUB ? 'H' : 'F', f.payload, f.len, now_s,
                 g_cfg.rawdump_routine);
     taskEXIT_CRITICAL(&heard_mux);
     if (new_session) bridge_on_session_open(f.payload, (int)f.len);
+    if (f.from == LISTEN_HUB && !strcmp(f.tag, "txsession ")) {
+        // the flap moves on to the next session: a command built for this one, still being
+        // retried, would only be heard by a flap which no longer listens to its key
+        taskENTER_CRITICAL(&cmd_mux);
+        if (cmd_readonly) cmd_retries = 0;
+        taskEXIT_CRITICAL(&cmd_mux);
+        cmd_listen_waiting_ack = cmd_listen_waiting_data = false;
+    }
     // its commands teach how to send them: see record.h
     if (!strcmp(f.tag, "txcmd ")) {
         bridge_on_hub_frame(f.payload, (int)f.len);

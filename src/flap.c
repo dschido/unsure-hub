@@ -48,6 +48,13 @@ static void publish(flap_t *f, flap_pub_t what, int slot)
 static int slot_of_number(const flap_t *f, const uint8_t number[FLAP_CHIP_LEN]);
 static void set_number(flap_t *f, int slot, const uint8_t number[FLAP_CHIP_LEN]);
 
+// all zero means "no chip"
+static bool is_blank(const uint8_t number[FLAP_CHIP_LEN])
+{
+    static const uint8_t none[FLAP_CHIP_LEN];
+    return !memcmp(number, none, FLAP_CHIP_LEN);
+}
+
 // ---- names, formatting and parsing ----
 
 const char *flap_lock_name(int mode)
@@ -207,6 +214,17 @@ bool flap_parse_hhmm(const char *s, uint16_t *minutes)
     return true;
 }
 
+// The "<slot>:" opening an entry of the pet or chip list; 0 if it is not one.
+static int parse_slot(const char **p)
+{
+    int slot = 0, digits = 0;
+    while (isdigit((unsigned char)**p) && digits < 3) { slot = slot * 10 + (*(*p)++ - '0'); digits++; }
+    while (**p == ' ') (*p)++;
+    if (!digits || slot < 1 || slot > FLAP_MAX_PETS || **p != ':') return 0;
+    (*p)++;
+    return slot;
+}
+
 bool flap_parse_pets(const char *spec, char pets[FLAP_MAX_PETS][FLAP_NAME_LEN])
 {
     memset(pets, 0, FLAP_MAX_PETS * FLAP_NAME_LEN);
@@ -214,11 +232,8 @@ bool flap_parse_pets(const char *spec, char pets[FLAP_MAX_PETS][FLAP_NAME_LEN])
     while (*p) {
         while (*p == ' ' || *p == ',') p++;
         if (!*p) break;
-        int slot = 0, digits = 0;
-        while (isdigit((unsigned char)*p) && digits < 3) { slot = slot * 10 + (*p++ - '0'); digits++; }
-        while (*p == ' ') p++;
-        if (!digits || slot < 1 || slot > FLAP_MAX_PETS || *p != ':') return false;
-        p++;
+        int slot = parse_slot(&p);
+        if (!slot) return false;
         while (*p == ' ') p++;
         size_t n = strcspn(p, ",");
         const char *next = p + n;
@@ -262,8 +277,7 @@ static bool parse_chip(const char *s, size_t len, uint8_t out[FLAP_CHIP_LEN])
     } else {
         return false;
     }
-    static const uint8_t none[FLAP_CHIP_LEN];    // all zero means "no chip"
-    return memcmp(out, none, FLAP_CHIP_LEN) != 0;
+    return !is_blank(out);
 }
 
 bool flap_parse_chips(const char *spec, flap_cfg_t *cfg)
@@ -274,11 +288,8 @@ bool flap_parse_chips(const char *spec, flap_cfg_t *cfg)
     while (*p) {
         while (*p == ' ' || *p == ',') p++;
         if (!*p) break;
-        int slot = 0, digits = 0;
-        while (isdigit((unsigned char)*p) && digits < 3) { slot = slot * 10 + (*p++ - '0'); digits++; }
-        while (*p == ' ') p++;
-        if (!digits || slot < 1 || slot > FLAP_MAX_PETS || *p != ':') return false;
-        p++;
+        int slot = parse_slot(&p);
+        if (!slot) return false;
         size_t n = strcspn(p, ",");
         if (!parse_chip(p, n, cfg->numbers[slot - 1])) return false;
         for (int i = 0; i < FLAP_MAX_PETS; i++) {    // a chip belongs to one pet
@@ -377,18 +388,29 @@ static bool in_extra_windows(const flap_t *f, uint16_t now)
     return false;
 }
 
+// "HH:MM-HH:MM", len characters.
+static bool parse_window(const char *s, size_t len, uint16_t *lo, uint16_t *hi)
+{
+    char a[6], b[6];
+    if (len != 11 || s[5] != '-') return false;
+    memcpy(a, s, 5);
+    a[5] = '\0';
+    memcpy(b, s + 6, 5);
+    b[5] = '\0';
+    return flap_parse_hhmm(a, lo) && flap_parse_hhmm(b, hi);
+}
+
 void flap_format_curfew_extra(const flap_cfg_t *cfg, char *out, size_t size)
 {
     size_t n = 0;
     out[0] = '\0';
     for (int i = 0; i < FLAP_CURFEW_EXTRA && n + 1 < size; i++) {
-        int k = 0;
-        if (cfg->extra[i].on) {
-            k = snprintf(out + n, size - n, "%02u:%02u-%02u:%02u", cfg->extra[i].lock_min / 60u,
-                         cfg->extra[i].lock_min % 60u, cfg->extra[i].unlock_min / 60u, cfg->extra[i].unlock_min % 60u);
-        }
-        if (k < 0 || (size_t)k >= size - n) return;
-        n += (size_t)k;
+        char window[12];
+        flap_format_curfew_window(cfg, i + 1, window, sizeof window);
+        size_t k = strlen(window);
+        if (k >= size - n) return;
+        memcpy(out + n, window, k + 1);
+        n += k;
         if (i + 1 < FLAP_CURFEW_EXTRA && n + 1 < size) {
             out[n++] = ',';
             out[n] = '\0';
@@ -405,15 +427,8 @@ bool flap_parse_curfew_extra(const char *spec, flap_cfg_t *cfg)
         const char *end = strchr(p, ',');
         size_t len = end ? (size_t)(end - p) : strlen(p);
         if (len) {
-            // HH:MM-HH:MM
-            char a[6], b[6];
-            if (len != 11 || p[5] != '-') return false;
-            memcpy(a, p, 5);
-            a[5] = '\0';
-            memcpy(b, p + 6, 5);
-            b[5] = '\0';
             uint16_t lo, hi;
-            if (!flap_parse_hhmm(a, &lo) || !flap_parse_hhmm(b, &hi)) return false;
+            if (!parse_window(p, len, &lo, &hi)) return false;
             got[i].lock_min = lo;
             got[i].unlock_min = hi;
             got[i].on = true;
@@ -452,20 +467,9 @@ void flap_format_curfew_window(const flap_cfg_t *cfg, int n, char *out, size_t s
 bool flap_set_curfew_window(flap_t *f, int n, const char *text)
 {
     if (n < 0 || n > FLAP_CURFEW_EXTRA) return false;
-    // the text of one window is that of a list of windows with one entry
-    flap_cfg_t probe;
-    memset(&probe, 0, sizeof probe);
     uint16_t lo = 0, hi = 0;
     bool on = text[0] != '\0';
-    if (on) {
-        char a[6], b[6];
-        if (strlen(text) != 11 || text[5] != '-') return false;
-        memcpy(a, text, 5);
-        a[5] = '\0';
-        memcpy(b, text + 6, 5);
-        b[5] = '\0';
-        if (!flap_parse_hhmm(a, &lo) || !flap_parse_hhmm(b, &hi)) return false;
-    }
+    if (on && !parse_window(text, strlen(text), &lo, &hi)) return false;
     if (n == 0) {
         // empty: no first window, only for a flap using records, which has the others
         if (!on && !f->st.records.key.valid) return false;
@@ -478,18 +482,6 @@ bool flap_set_curfew_window(flap_t *f, int n, const char *text)
     f->cfg_dirty = true;
     f->curfew_retry_ms = 0;    // the hub curfew follows at once
     flog(f, "CURFEW window %d: %s", n + 1, on ? text : "not used");
-    publish(f, FLAP_PUB_ALL, 0);
-    return true;
-}
-
-bool flap_set_curfew_extra(flap_t *f, const char *spec)
-{
-    if (!flap_parse_curfew_extra(spec, &f->cfg)) return false;
-    f->cfg_dirty = true;
-    f->curfew_retry_ms = 0;    // the hub curfew follows at once
-    char text[48];
-    flap_format_curfew_extra(&f->cfg, text, sizeof text);
-    flog(f, "CURFEW more windows: %s", text[0] ? text : "none");
     publish(f, FLAP_PUB_ALL, 0);
     return true;
 }
@@ -509,9 +501,7 @@ bool flap_in_curfew(const flap_t *f, flap_time_t t)
 
 bool flap_state_size_ok(size_t size)
 {
-    // the state only grows at its end: one size per earlier layout
-    return size == sizeof(flap_state_t) || size == offsetof(flap_state_t, hub_curfew) ||
-           size == offsetof(flap_state_t, records) || size == offsetof(flap_state_t, chip_key);
+    return size == sizeof(flap_state_t);
 }
 
 void flap_init(flap_t *f, const flap_cfg_t *cfg, const flap_ops_t *ops, const flap_state_t *saved)
@@ -519,10 +509,9 @@ void flap_init(flap_t *f, const flap_cfg_t *cfg, const flap_ops_t *ops, const fl
     memset(f, 0, sizeof *f);
     f->cfg = *cfg;
     f->ops = *ops;
-    if (saved && saved->version == FLAP_STATE_VERSION) {
+    if (saved) {
         f->st = *saved;
     } else {
-        f->st.version = FLAP_STATE_VERSION;
         f->st.active = -1;
         f->st.lock_mode = FLAP_LOCK_UNKNOWN;
     }
@@ -547,12 +536,12 @@ void flap_sync_key(flap_t *f)
              s->hdr[0], s->hdr[1]);
         return;
     }
-    if (f->ops.set_key) f->ops.set_key(f->ops.ctx, s->hdr, &s->k[4], s->chk12);
+    if (f->ops.set_key) f->ops.set_key(f->ops.ctx, s->hdr, s->k, s->chk12);
 }
 
 static void set_k(flap_session_t *s, int i, uint8_t v)
 {
-    s->k[i] = v;
+    REC_KEY_AT(s->k, i) = v;
     s->known |= BIT_(i);
 }
 
@@ -567,9 +556,9 @@ static bool solve_k10(flap_session_t *s)
     if (!s->has_chk12 || (s->known & KEYS_SOLVE10) != KEYS_SOLVE10) return false;
     uint8_t x = s->chk12 ^ 0x2C;
     for (int i = 4; i <= 11; i++) {
-        if (i != 10) x ^= s->k[i];
+        if (i != 10) x ^= REC_KEY_AT(s->k, i);
     }
-    if (has_k(s, 10) && s->k[10] == x) return false;
+    if (has_k(s, 10) && REC_KEY_AT(s->k, 10) == x) return false;
     set_k(s, 10, x);
     return true;
 }
@@ -618,7 +607,7 @@ static bool observe_clock_key(flap_t *f, flap_session_t *s, uint8_t b11, uint8_t
         s->verified = false;
         return true;
     }
-    if (s->k[11] == k11) {
+    if (REC_KEY_AT(s->k, 11) == k11) {
         bool changed = !(s->hours & BIT_(t.hour));
         s->hours |= BIT_(t.hour);
         bool even = (s->hours & 0x555555u) != 0, odd = (s->hours & 0xAAAAAAu) != 0;
@@ -700,11 +689,12 @@ static flap_session_t *learn_key(flap_t *f, const uint8_t *b, size_t n, flap_tim
     }
     // cross-check k[11] against reg 33 (hourly battery + clock)
     if ((n == 14 || n == 16) && has_k(s, 6) && has_k(s, 7) && has_k(s, 9)) {
-        unsigned reg = ((b[6] ^ s->k[6]) << 8) | (b[7] ^ s->k[7]);
-        unsigned rlen = b[9] ^ s->k[9];
+        unsigned reg = ((b[6] ^ REC_KEY_AT(s->k, 6)) << 8) | (b[7] ^ REC_KEY_AT(s->k, 7));
+        unsigned rlen = b[9] ^ REC_KEY_AT(s->k, 9);
         if (reg == 33 && (rlen == 3 || rlen == 5)) {
             // the high bit of the minute byte is not part of the time
-            uint8_t b12 = has_k(s, 12) ? (uint8_t)(((b[12] ^ s->k[12]) & 0x7F) ^ s->k[12]) : b[12];
+            uint8_t k12 = REC_KEY_AT(s->k, 12);
+            uint8_t b12 = has_k(s, 12) ? (uint8_t)(((b[12] ^ k12) & 0x7F) ^ k12) : b[12];
             if (observe_clock_key(f, s, b[11], b12, t)) changed = true;
         }
     }
@@ -774,13 +764,7 @@ bool flap_command_key_ready(const flap_t *f)
 // that the deep key covers it and that flap_command_key_ready's own session check agrees.
 bool flap_curfew_entry_verified(const flap_t *f, int n)
 {
-    return flap_command_key_ready(f) && rec_curfew_entry_verified(&f->st.records.key, &f->deep.key, n);
-}
-
-static bool is_blank_number(const uint8_t *number)
-{
-    static const uint8_t none[FLAP_CHIP_LEN];
-    return !memcmp(number, none, FLAP_CHIP_LEN);
+    return flap_command_key_ready(f) && rec_curfew_entry_verified(&f->st.records.key, &f->st.records.deep, n);
 }
 
 // The entry of the chip of a pet, NULL if the flap has not shown it.
@@ -868,15 +852,9 @@ static void note_access(flap_t *f, const rec_setting_t *s)
     if (slot) publish(f, FLAP_PUB_PET, slot);
 }
 
-// The name of the access a setting of that value gives.
-static const char *access_name(uint8_t value)
-{
-    return value == REC_DELETED ? "removed" : flap_access_name(access_of_value(value));
-}
-
 const char *flap_setting_access_name(uint8_t value)
 {
-    return access_name(value);
+    return value == REC_DELETED ? "removed" : flap_access_name(access_of_value(value));
 }
 
 // Reports an access request which failed or cannot be sent.
@@ -884,7 +862,7 @@ static void report_pet_failure(flap_t *f, int slot, uint8_t access, const char *
 {
     char pet[FLAP_NAME_LEN], target[FLAP_NAME_LEN + 16];
     flap_pet_name(f, slot, pet, sizeof pet);
-    snprintf(target, sizeof target, "%s %s", pet, access_name(access));
+    snprintf(target, sizeof target, "%s %s", pet, flap_setting_access_name(access));
     snprintf(f->cmd_status, sizeof f->cmd_status, "failed: %s", reason);
     flog(f, "ACCESS COMMAND FAILED (%s): %s", target, reason);
     if (f->ops.command_failed) f->ops.command_failed(f->ops.ctx, target, reason);
@@ -906,7 +884,7 @@ static void list_send_ack(flap_t *f)
 {
     if (!f->list.ack_due || !f->utc || !flap_command_key_ready(f)) return;
     uint8_t frame[REC_ACK_LEN];
-    rec_build_ack(&f->st.records.key, f->list.ack, f->utc, frame);
+    rec_build_ack_of(&f->st.records.key, f->list.ack, f->utc, REC_SETTING, frame);
     if (f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true, true)) f->list.ack_due = false;
 }
 
@@ -1010,9 +988,12 @@ static void list_place(flap_t *f, const rec_setting_t *s)
         f->dirty = true;
         if (slot) publish(f, FLAP_PUB_PET, slot);
     }
-    if (!memcmp(s->target, REC_FLAP, REC_TARGET_LEN)) return;      // an empty place
+    if (!memcmp(s->target, REC_FLAP, REC_TARGET_LEN)) {     // an empty place
+        flog(f, "CHIPS: place %u: empty", s->place);
+        return;
+    }
     uint8_t type = s->target[REC_TARGET_LEN - 1];
-    if ((type != 1 && type != 3) || access_of_value(s->value) < 0 || is_blank_number(s->target)) {
+    if ((type != 1 && type != 3) || access_of_value(s->value) < 0 || is_blank(s->target)) {
         flog(f, "CHIPS: place %u is not understood", s->place);
         return;
     }
@@ -1023,7 +1004,7 @@ static void list_place(flap_t *f, const rec_setting_t *s)
     if (!slot) return;
     char pet[FLAP_NAME_LEN];
     flap_pet_name(f, slot, pet, sizeof pet);
-    flog(f, "CHIPS: place %u: %s, %s", s->place, pet, access_name(s->value));
+    flog(f, "CHIPS: place %u: %s, %s", s->place, pet, flap_setting_access_name(s->value));
 }
 
 // Whether a report of this length holds one record of the memory: alone, or followed by
@@ -1050,6 +1031,7 @@ static bool list_report(flap_t *f, const uint8_t *b, size_t n, int64_t now_ms, f
     uint16_t record;
     if (rec_read_answer(key, b, n, f->list.request, &record)) {
         f->list.step = 2;       // place 0, the flap itself, only needs to be acknowledged
+        flog(f, "CHIPS: the flap answers the reading, record %u", record);
     } else if (f->list.step == 2 && is_list_length(n) && rec_read_report(key, b, n, &s) && !s.end) {
         record = s.number;
         note_record_clock(f, &s, t);
@@ -1116,12 +1098,6 @@ void flap_refuse_time(flap_t *f, const char *reason)
     flog(f, "TIME: %s", f->time_set.status);
 }
 
-void flap_refuse_curfew_write(flap_t *f, const char *reason)
-{
-    snprintf(f->curfew_write.status, sizeof f->curfew_write.status, "failed: %s", reason);
-    flog(f, "CURFEW WRITE: %s", f->curfew_write.status);
-}
-
 bool flap_request_state(flap_t *f, uint8_t type, int64_t now_ms)
 {
     rec_key_t *key = &f->st.records.key;
@@ -1181,14 +1157,6 @@ void flap_read_curfew(flap_t *f, int64_t now_ms)
     snprintf(f->curfew_read.status, sizeof f->curfew_read.status, "reading the flap's memory...");
 }
 
-// The plain bytes of a report of the session as far as the key goes, then the rest as received:
-// what to log of a frame which is not understood. False if it is not a report of the session.
-static bool describe_report(const flap_t *f, const uint8_t *b, size_t n, uint8_t p[REC_KEY_LEN], char *text,
-                            size_t size)
-{
-    return rec_describe_report(&f->st.records.key, b, n, p, text, size);
-}
-
 static bool same_window(const rec_curfew_entry_t *a, const rec_curfew_entry_t *b);
 
 // The curfew record of a report answering a state request of type REC_CURFEW, decoded as far
@@ -1197,14 +1165,14 @@ static bool same_window(const rec_curfew_entry_t *a, const rec_curfew_entry_t *b
 static void probe_curfew(flap_t *f, const uint8_t *b, size_t n)
 {
     const rec_key_t *key = &f->st.records.key;
-    bool deep_matches = f->deep.key.valid && f->deep.key.hdr[0] == key->hdr[0] && f->deep.key.hdr[1] == key->hdr[1];
+    bool deep_matches = f->st.records.deep.valid && f->st.records.deep.hdr[0] == key->hdr[0] && f->st.records.deep.hdr[1] == key->hdr[1];
     if (f->curfew_resolve.pending) {
         f->curfew_resolve.pending = false;
         // jumps straight to the entries over whatever lies before them, unread -- no capture
         // needed; only a command long enough to reach them (rec_extend_curfew_key) grows
         // reach itself, which this never touches
-        int added = rec_jump_curfew_key(&f->deep.key, key, b, n, f->curfew_resolve.entries, f->utc);
-        if (added == 0 && deep_matches && !f->deep.key.entries_known) added = rec_extend_curfew_key(&f->deep.key, b, n, f->curfew_resolve.entries);
+        int added = rec_jump_curfew_key(&f->st.records.deep, key, b, n, f->curfew_resolve.entries, f->utc);
+        if (added == 0 && deep_matches && !f->st.records.deep.entries_known) added = rec_extend_curfew_key(&f->st.records.deep, b, n, f->curfew_resolve.entries);
         rec_curfew_entry_t found_entries[4];
         uint8_t found_reach[4];
         bool found = rec_read_curfew(key->k, REC_KEY_LEN, b, n, found_entries, found_reach);
@@ -1223,15 +1191,15 @@ static void probe_curfew(flap_t *f, const uint8_t *b, size_t n)
         }
         flog(f, "CURFEW KEY: %s", f->curfew_resolve.status);
         f->dirty = true;
-        deep_matches = f->deep.key.valid && f->deep.key.hdr[0] == key->hdr[0] && f->deep.key.hdr[1] == key->hdr[1];
+        deep_matches = f->st.records.deep.valid && f->st.records.deep.hdr[0] == key->hdr[0] && f->st.records.deep.hdr[1] == key->hdr[1];
     }
     const uint8_t *k = key->k;
     size_t reach = REC_KEY_LEN;
     if (deep_matches) {
-        k = f->deep.key.k;
-        reach = f->deep.key.reach;
-        size_t entries_reach = (size_t)f->deep.key.entries_at + f->deep.key.entries_known;
-        if (f->deep.key.entries_known && entries_reach > reach) reach = entries_reach;
+        k = f->st.records.deep.k;
+        reach = f->st.records.deep.reach;
+        size_t entries_reach = (size_t)f->st.records.deep.entries_at + f->st.records.deep.entries_known;
+        if (f->st.records.deep.entries_known && entries_reach > reach) reach = entries_reach;
     }
     if (!rec_read_curfew(k, reach, b, n, f->curfew_read.entries, f->curfew_read.reach)) return;
     f->curfew_read.got = true;
@@ -1244,12 +1212,14 @@ static void probe_curfew(flap_t *f, const uint8_t *b, size_t n)
         uint8_t r = f->curfew_read.reach[i];
         const rec_curfew_entry_t *e = &f->curfew_read.entries[i];
         at += (size_t)snprintf(line + at, sizeof line - at, "%s%d: ", i ? ", " : "", i);
+        // the hour is whole once the byte holding its fifth bit is reached, else known mod 16
         if (r >= 6) {
-            at += (size_t)snprintf(line + at, sizeof line - at, "%u:%02u-%u:%02u (hour mod 8) %s",
-                                   e->start_hour, e->start_min, e->end_hour, e->end_min, e->on ? "on" : "off");
+            at += (size_t)snprintf(line + at, sizeof line - at, "%u:%02u%s-%u:%02u%s %s",
+                                   e->start_hour, e->start_min, r >= 3 ? "" : " (hour mod 16)",
+                                   e->end_hour, e->end_min, r >= 7 ? "" : " (hour mod 16)", e->on ? "on" : "off");
         } else if (r >= 2) {
-            at += (size_t)snprintf(line + at, sizeof line - at, "%u:%02u (hour mod 8), end not reached",
-                                   e->start_hour, e->start_min);
+            at += (size_t)snprintf(line + at, sizeof line - at, "%u:%02u%s, end not reached",
+                                   e->start_hour, e->start_min, r >= 3 ? "" : " (hour mod 16)");
         } else {
             at += (size_t)snprintf(line + at, sizeof line - at, "not reached");
         }
@@ -1270,11 +1240,11 @@ static void probe_curfew(flap_t *f, const uint8_t *b, size_t n)
 }
 
 // Logs a report heard while a state was asked for, and acknowledges its record.
-static void probe_report(flap_t *f, const uint8_t *b, size_t n, int64_t now_ms)
+static void probe_report(flap_t *f, const uint8_t *b, size_t n)
 {
     uint8_t p[REC_KEY_LEN] = { 0 };
     char text[160];
-    if (!describe_report(f, b, n, p, text, sizeof text)) return;
+    if (!rec_describe_report(&f->st.records.key, b, n, p, text, sizeof text)) return;
     flog(f, "STATE: %s", text);
     if (f->probe.type == REC_CURFEW) probe_curfew(f, b, n);
     uint16_t record = (uint16_t)(p[10] << 8 | p[9]);
@@ -1282,18 +1252,22 @@ static void probe_report(flap_t *f, const uint8_t *b, size_t n, int64_t now_ms)
     uint8_t frame[REC_ACK_LEN];
     rec_build_ack_of(&f->st.records.key, record, f->utc, p[7], frame);
     if (f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true, true)) f->probe.acked = record;
-    (void)now_ms;
 }
 
 void flap_set_time(flap_t *f, int64_t now_ms, int offset_min)
 {
+    f->time_set.queued = false;
     const char *why = NULL;
     rec_key_t *key = &f->st.records.key;
     uint8_t frame[REC_TIME_LEN];
     if (!flap_command_key_ready(f)) why = NO_KEY;
     else if (!f->utc) why = "the clock is not synchronised";
     else if (f->pending_target >= 0 || f->pending_pet || f->time_set.pending || f->curfew_write.pending) {
-        why = "another command is waiting";
+        f->time_set.queued = true;
+        snprintf(f->time_set.status, sizeof f->time_set.status,
+                 "queued: another command is in the way, retrying once it is done");
+        flog(f, "TIME: %s", f->time_set.status);
+        return;
     }
     if (!why) {
         rec_build_time(key, (uint16_t)(key->number + 1), f->utc + offset_min * 60, frame);
@@ -1333,7 +1307,8 @@ static bool hear_time_ack(flap_t *f, const uint8_t *b, size_t n)
 // ack as any other command of the session). True if the report is that.
 static bool hear_curfew_write_ack(flap_t *f, const uint8_t *b, size_t n)
 {
-    if (!f->curfew_write.pending || !rec_read_ack_of(&f->st.records.key, b, n, f->curfew_write.number, REC_CURFEW)) {
+    if (!f->curfew_write.pending ||
+        !rec_read_curfew_write_ack(&f->st.records.key, b, n, f->curfew_write.number)) {
         return false;
     }
     f->curfew_write.pending = false;
@@ -1341,7 +1316,39 @@ static bool hear_curfew_write_ack(flap_t *f, const uint8_t *b, size_t n)
     flog(f, "CURFEW WRITE: acknowledged");
     f->curfew_write.verify = true;
     f->curfew_read.queued = true;      // read it back as soon as nothing is in the way
+    // force a clock sync too: a drifted flap clock, not the curfew itself, could otherwise be
+    // why the windows just written look like they never apply (docs/PROTOCOL.md's own open
+    // question -- "the flap either holds no such curfew or does not apply it by itself")
+    f->time_set.queued = true;
     return true;
+}
+
+// TEMP: see flap.h. No decrypted check here, unlike hear_curfew_write_ack -- the sweep's own
+// signal (a MAC-level ack matching the frame it sent) already is one, the same way the flap's
+// own answer to 0x0e is taken as one for a session change.
+void flap_note_curfew_write_swept(flap_t *f, unsigned delta, const uint8_t *sent, size_t n)
+{
+    f->curfew_write.pending = false;
+    snprintf(f->curfew_write.status, sizeof f->curfew_write.status,
+             "acknowledged by the flap (sweep delta 0x%02x)", delta);
+    flog(f, "CURFEW WRITE: acknowledged by the sweep");
+    f->curfew_write.verify = true;
+    f->curfew_read.queued = true;
+    f->time_set.queued = true;
+    // relearn the deep key's own checksum-byte entry straight from this: sent is the frame
+    // before the sweep's correction, so the one genuinely accepted is sent with its last byte
+    // XORed by delta, the same way main.c built it -- rec_learn_curfew_write then derives
+    // deep->k[58] the usual way (rec_jump_curfew_key, a capture) instead of leaving the sweep to
+    // find it again on every future write of this session.
+    if (n == REC_CURFEW_LEN) {
+        uint8_t fixed[REC_CURFEW_LEN];
+        memcpy(fixed, sent, REC_CURFEW_LEN);
+        fixed[REC_CURFEW_LEN - 1] ^= (uint8_t)delta;
+        if (rec_learn_curfew_write(&f->st.records.deep, &f->st.records.key, fixed, REC_CURFEW_LEN,
+                                    f->curfew_write.entries) > 0) {
+            flog(f, "CURFEW WRITE: deep key's checksum byte relearnt from the sweep");
+        }
+    }
 }
 
 void flap_resolve_curfew_key(flap_t *f, const rec_curfew_entry_t entries[4], int64_t now_ms)
@@ -1373,7 +1380,7 @@ void flap_resolve_curfew_key(flap_t *f, const rec_curfew_entry_t entries[4], int
 }
 
 // Minutes since midnight of a window's start or end, 0..1439: the real hour as typed in for a
-// write, not the "mod 8" a reading back only ever gives (rec_curfew_entry_t's own comment).
+// write, not the "mod 16" a reading short of the fifth hour bit gives (rec_read_curfew).
 static int curfew_minutes(uint8_t hour, uint8_t min)
 {
     return hour * 60 + min;
@@ -1432,6 +1439,24 @@ void flap_write_curfew_memory(flap_t *f, const rec_curfew_entry_t entries[4], in
         flog(f, "CURFEW WRITE: %s", f->curfew_write.status);
         return;
     }
+    // every command carries all four entries, whatever the one actually changed (PROTOCOL.md);
+    // an entry not verified goes out as a zero guess for whatever byte key/deep do not cover,
+    // not as the real entries[i] -- sent anyway (see below), but worth knowing before reading
+    // back finds it wrong and the cause looks like the window just changed, not an old one
+    {
+        char unverified[16] = "";
+        for (int i = 0; i < 4; i++) {
+            if (!rec_curfew_entry_verified(key, &f->st.records.deep, i)) {
+                char num[4];
+                snprintf(num, sizeof num, "%s%d", *unverified ? "," : "", i);
+                strncat(unverified, num, sizeof unverified - strlen(unverified) - 1);
+            }
+        }
+        if (*unverified) {
+            flog(f, "CURFEW WRITE: window(s) %s not verified yet -- sent as a zero guess for "
+                    "whatever byte the key does not cover, not the real value", unverified);
+        }
+    }
     if (flap_busy_briefly(f)) {
         f->curfew_write.queued = true;
         snprintf(f->curfew_write.status, sizeof f->curfew_write.status,
@@ -1441,7 +1466,7 @@ void flap_write_curfew_memory(flap_t *f, const rec_curfew_entry_t entries[4], in
     }
     uint16_t number = (uint16_t)(key->number + 1);
     uint8_t frame[REC_CURFEW_LEN];
-    rec_build_curfew(key, &f->deep.key, number, f->utc, entries, frame);
+    rec_build_curfew(key, &f->st.records.deep, number, f->utc, entries, frame);
     // true (readonly): rides the flap's own check-in while listening too, same as a state
     // request -- the official hub never learns the number this uses, so one of its own
     // commands could later be rejected as already seen; accepted for now to validate the write
@@ -1512,7 +1537,7 @@ static void chain_tick(flap_t *f, int64_t now_ms)
     }
     const rec_key_t *key = &f->st.records.key;
     bool covered = true;
-    for (int i = 0; i < 4; i++) covered = covered && rec_curfew_entry_verified(key, &f->deep.key, i);
+    for (int i = 0; i < 4; i++) covered = covered && rec_curfew_entry_verified(key, &f->st.records.deep, i);
     if (covered) {
         // the reading just decoded with that key must be what the windows given said it was:
         // otherwise they were not the flap's, and the key solved from them is wrong
@@ -1615,6 +1640,21 @@ static void curfew_tick(flap_t *f, flap_time_t t, int64_t now_ms)
     }
 }
 
+// The flap reported its lock mode: fails or confirms the command in flight.
+static void lock_reported(flap_t *f, int mode)
+{
+    if (f->pending_target >= 0 && mode != f->pending_target) {
+        char reason[80];
+        snprintf(reason, sizeof reason, "flap reported %s instead of %s", flap_lock_name(mode),
+                 flap_lock_name(f->pending_target));
+        fail_cmd(f, reason, -1);
+        return;
+    }
+    f->pending_target = -1;
+    snprintf(f->cmd_status, sizeof f->cmd_status, "confirmed");
+    publish(f, FLAP_PUB_LOCK, 0);
+}
+
 // A setting reported by the flap: what it is now set to.
 static void handle_setting_report(flap_t *f, const rec_setting_t *s)
 {
@@ -1628,16 +1668,7 @@ static void handle_setting_report(flap_t *f, const rec_setting_t *s)
         f->st.lock_mode = (int8_t)mode;
         f->dirty = true;
         flog(f, "LOCK MODE -> %s", flap_lock_name(mode));
-        if (f->pending_target >= 0 && mode != f->pending_target) {
-            char reason[80];
-            snprintf(reason, sizeof reason, "flap reported %s instead of %s", flap_lock_name(mode),
-                     flap_lock_name(f->pending_target));
-            fail_cmd(f, reason, -1);
-            return;
-        }
-        f->pending_target = -1;
-        snprintf(f->cmd_status, sizeof f->cmd_status, "confirmed");
-        publish(f, FLAP_PUB_LOCK, 0);
+        lock_reported(f, mode);
         return;
     }
     note_access(f, s);
@@ -1645,7 +1676,7 @@ static void handle_setting_report(flap_t *f, const rec_setting_t *s)
     if (!slot) return;
     char pet[FLAP_NAME_LEN];
     flap_pet_name(f, slot, pet, sizeof pet);
-    flog(f, "ACCESS: %s -> %s", pet, access_name(s->value));
+    flog(f, "ACCESS: %s -> %s", pet, flap_setting_access_name(s->value));
     if (f->pending_pet != slot) return;
     if (s->value != f->pending_access) {
         fail_pet(f, "the flap reported another access");
@@ -1663,7 +1694,7 @@ static bool hear_bare_ack(flap_t *f, const uint8_t *b, size_t n)
 {
     // the number of the key is that of the latest command sent: the one in flight
     if ((f->pending_target < 0 && !f->pending_pet) ||
-        !rec_read_ack(&f->st.records.key, b, n, f->st.records.key.number)) {
+        !rec_read_ack_of(&f->st.records.key, b, n, f->st.records.key.number, REC_SETTING)) {
         return false;
     }
     if (f->pending_pet) {
@@ -1682,7 +1713,7 @@ static bool hear_bare_ack(flap_t *f, const uint8_t *b, size_t n)
         } else {
             if (!a || a->access != f->pending_access) return true;
             f->pending_pet = 0;
-            flog(f, "ACCESS: unchanged, %s", access_name(a->access));
+            flog(f, "ACCESS: unchanged, %s", flap_setting_access_name(a->access));
             publish(f, FLAP_PUB_PET, slot);
         }
     } else {
@@ -1725,7 +1756,7 @@ static const char *cmd_type_name(uint8_t type)
     }
 }
 
-// Keeps a frame of an unfamiliar kind for flap_replay_pending, whether or not the command key
+// Keeps a frame of an unfamiliar kind for replay_kept, whether or not the command key
 // reaches it yet. Returns its slot.
 static unsigned remember(flap_t *f, const char *tag, const uint8_t *b, size_t n)
 {
@@ -1746,7 +1777,7 @@ static void curfew_window1_hint(const uint8_t *p, char *out, size_t outsz)
     snprintf(out, outsz, ", curfew window 1 start: %u:%02u UTC", hour, minute);
 }
 
-static void replay_partial(flap_t *f);
+static void replay_kept(flap_t *f, const rec_key_t *key, const char *note);
 
 // A report may complete a decode-only key, without waiting for an acknowledgement that the other
 // hub often sends in another session.
@@ -1758,7 +1789,7 @@ static void learn_partial(flap_t *f)
     f->partial = key;
     if (!changed) return;
     flog(f, "Decode key (bytes 14-24 only) learnt for session %02x%02x", key.hdr[0], key.hdr[1]);
-    replay_partial(f);
+    replay_kept(f, &f->partial, " (replayed, partial key: bytes 9-13 unreliable)");
 }
 
 // Decodes a kept frame as far as the key reaches, for diagnosis, and logs it if it does. True if
@@ -1794,7 +1825,7 @@ static void replay_session_open(flap_t *f)
     }
     uint8_t p[REC_KEY_LEN];
     char text[160];
-    if (describe_report(f, f->session_open.bytes, f->session_open.len, p, text, sizeof text)) {
+    if (rec_describe_report(&f->st.records.key, f->session_open.bytes, f->session_open.len, p, text, sizeof text)) {
         flog(f, "SESSION %02x%02x opened: %s", f->session_open.hdr[0], f->session_open.hdr[1], text);
     }
     f->session_open.pending = false;
@@ -1802,7 +1833,47 @@ static void replay_session_open(flap_t *f)
 
 void flap_replay_frame(flap_t *f, const uint8_t *frame, size_t n)
 {
+    // diagnostic only: a curfew write's own number, already marked used by flap_hear_command
+    // the moment it was overheard (see there), tells before sending whether the flap is
+    // expected to reject this exact replay as already seen -- not why send_record itself fails
+    uint16_t number;
+    if (rec_peek_curfew_number(&f->st.records.key, frame, n, &number)) {
+        uint16_t last = f->st.records.key.number;
+        if (number <= last) {
+            flog(f, "REPLAY: curfew command %u already marked used (last %u) -- "
+                    "the flap is expected to drop this as already seen", (unsigned)number, (unsigned)last);
+        } else {
+            flog(f, "REPLAY: curfew command %u is fresh (last %u) -- "
+                    "a rejection would point elsewhere (timing, a stale embedded time, a MAC-level duplicate)",
+                 (unsigned)number, (unsigned)last);
+        }
+    }
     if (f->ops.send_record) f->ops.send_record(f->ops.ctx, frame, n, false, true);
+}
+
+bool flap_replay_curfew_fresh(flap_t *f, const uint8_t *frame, size_t n, bool fresh_time)
+{
+    rec_key_t *key = &f->st.records.key;
+    uint16_t old_number = 0;
+    rec_peek_curfew_number(key, frame, n, &old_number);
+    rec_curfew_entry_t entries[4];
+    int64_t orig_utc;
+    if (!rec_read_curfew_write(key, &f->st.records.deep, frame, n, entries, &orig_utc)) {
+        flog(f, "REPLAY (fresh number): the deep key does not yet cover all four entries -- refusing, "
+                "it would send zero guesses for whichever is not actually known");
+        return false;
+    }
+    uint16_t fresh_number = (uint16_t)(key->number + 1);
+    int64_t utc = fresh_time ? f->utc : orig_utc;
+    uint8_t out[REC_CURFEW_LEN];
+    rec_build_curfew(key, &f->st.records.deep, fresh_number, utc, entries, out);
+    flog(f, "REPLAY (fresh number): command %u (was %u), %s -- a rejection now points away from "
+            "the number, toward timing, a stale time, or a MAC-level duplicate",
+         (unsigned)fresh_number, (unsigned)old_number, fresh_time ? "time refreshed to now" : "original time kept");
+    if (!f->ops.send_record) return false;
+    bool ok = f->ops.send_record(f->ops.ctx, out, sizeof out, false, true);
+    if (ok) { key->number = fresh_number; f->dirty = true; }
+    return ok;
 }
 
 void flap_note_session_open(flap_t *f, const uint8_t *b, size_t n)
@@ -1817,27 +1888,14 @@ void flap_note_session_open(flap_t *f, const uint8_t *b, size_t n)
     replay_session_open(f);    // a key already reaching this session, learnt before it opened
 }
 
-static void replay_partial(flap_t *f)
-{
-    if (!f->partial.valid) return;
-    for (int i = 0; i < FLAP_PENDING_FRAMES; i++) {
-        if (!f->pending.logged[i] && f->pending.frame[i].len &&
-            try_log(f, &f->partial, &f->pending.frame[i], " (replayed, partial key: bytes 9-13 unreliable)")) {
-            f->pending.logged[i] = true;
-        }
-    }
-}
-
 // A key just learnt or renewed may explain frames kept earlier, from before the session it is
 // of was known: the session of a curfew often rotates before the hub happens to send a plain
 // setting to learn from.
-static void replay_pending(flap_t *f)
+static void replay_kept(flap_t *f, const rec_key_t *key, const char *note)
 {
-    const rec_key_t *key = &f->st.records.key;
     if (!key->valid) return;
     for (int i = 0; i < FLAP_PENDING_FRAMES; i++) {
-        if (!f->pending.logged[i] && f->pending.frame[i].len &&
-            try_log(f, key, &f->pending.frame[i], " (replayed)")) {
+        if (!f->pending.logged[i] && f->pending.frame[i].len && try_log(f, key, &f->pending.frame[i], note)) {
             f->pending.logged[i] = true;
         }
     }
@@ -1859,8 +1917,11 @@ void flap_hear_command(flap_t *f, const uint8_t *b, size_t n, flap_time_t t)
         // the setting which taught it tells where the flap keeps its chip
         if (rec_read_command(current, f->learn.setting, REC_SETTING_LEN, &s)) note_access(f, &s);
         publish(f, FLAP_PUB_ALL, 0);
-        replay_pending(f);
+        replay_kept(f, current, " (replayed)");
         replay_session_open(f);
+        // the keys of a session last until the other hub opens the next one, seconds later: with the
+        // windows of the flap given, its curfew key is solved at once, not when somebody asks
+        if (changed && f->curfew_resolve.known) f->curfew_resolve.queued = true;
     } else if (rec_read_command(current, b, n, &s)) {
         if (s.number > current->number) current->number = s.number;
         f->dirty = true;
@@ -1872,7 +1933,7 @@ void flap_hear_command(flap_t *f, const uint8_t *b, size_t n, flap_time_t t)
         // ours then repeats or falls behind, and the flap drops it as already seen
         if (rec_peek_curfew_number(current, b, n, &number)) flap_record_number_used(f, number);
         // a command of a kind nothing above reads: kept for diagnosis (a curfew, say), decoded
-        // right away if the key already reaches it, or later by replay_pending otherwise
+        // right away if the key already reaches it, or later by replay_kept otherwise
         unsigned i = remember(f, "txcmd", b, n);
         if (current->valid && try_log(f, current, &f->pending.frame[i], "")) {
             f->pending.logged[i] = true;
@@ -1900,7 +1961,7 @@ bool flap_solve_further(flap_t *f, const capture_frame_t *frames, int n)
     if (f->curfew_resolve.known) {
         for (int i = 0; i < n; i++) {
             if (strcmp(frames[i].tag, "txcmd") || frames[i].len != REC_CURFEW_LEN) continue;
-            int added = rec_learn_curfew_write(&f->deep.key, &f->st.records.key, frames[i].bytes,
+            int added = rec_learn_curfew_write(&f->st.records.deep, &f->st.records.key, frames[i].bytes,
                                                frames[i].len, f->curfew_resolve.entries);
             if (added == 0) {
                 const uint8_t *b = frames[i].bytes;
@@ -1914,6 +1975,7 @@ bool flap_solve_further(flap_t *f, const capture_frame_t *frames, int n)
                 continue;
             }
             solved = true;
+            f->dirty = true;
             snprintf(f->deep.status, sizeof f->deep.status,
                      "solved %d more byte%s of the entries from its own curfew write",
                      added, added == 1 ? "" : "s");
@@ -1957,14 +2019,15 @@ bool flap_solve_further(flap_t *f, const capture_frame_t *frames, int n)
     // a shorter command solved from this same session must not undo a longer one already known,
     // nor the curfew entries above (or an earlier rec_jump_curfew_key): kept as they stand, only
     // replaced by one that itself reaches further
-    bool same = f->deep.key.valid && f->deep.key.hdr[0] == key.hdr[0] && f->deep.key.hdr[1] == key.hdr[1];
-    if (same && f->deep.key.reach >= key.reach) {
-        memcpy(&key, &f->deep.key, sizeof key);
+    bool same = f->st.records.deep.valid && f->st.records.deep.hdr[0] == key.hdr[0] && f->st.records.deep.hdr[1] == key.hdr[1];
+    if (same && f->st.records.deep.reach >= key.reach) {
+        memcpy(&key, &f->st.records.deep, sizeof key);
     } else if (same) {
-        key.entries_at = f->deep.key.entries_at;
-        key.entries_known = f->deep.key.entries_known;
+        key.entries_at = f->st.records.deep.entries_at;
+        key.entries_known = f->st.records.deep.entries_known;
     }
-    f->deep.key = key;
+    f->st.records.deep = key;
+    f->dirty = true;
     f->deep.type = type;
     snprintf(f->deep.status, sizeof f->deep.status, "key known up to byte %u of command type 0x%02x",
              key.reach - 1u, type);
@@ -1973,7 +2036,7 @@ bool flap_solve_further(flap_t *f, const capture_frame_t *frames, int n)
     // the constants beside the times (+2, +3, +6, +7 of each entry), to settle what the hub writes
     if (type == REC_CURFEW && s->len == REC_CURFEW_LEN && key.reach >= REC_CURFEW_LEN - 1) {
         uint8_t plain[REC_CURFEW_LEN];
-        for (size_t i = 14; i < REC_CURFEW_LEN - 1; i++) plain[i] = s->bytes[i] ^ key.k[i];
+        for (size_t i = 14; i < REC_CURFEW_LEN - 1; i++) plain[i] = s->bytes[i] ^ REC_KEY_AT(key.k, i);
         char hex[2 * REC_CURFEW_LEN + 1];
         rec_to_hex(plain + 14, REC_CURFEW_LEN - 15, hex);
         flog(f, "DEEP KEY: curfew write plain bytes 14..57: %s", hex);
@@ -2013,7 +2076,7 @@ static void request_chip(flap_t *f, int slot, uint8_t access, int64_t now_ms)
     char pet[FLAP_NAME_LEN];
     flap_pet_name(f, slot, pet, sizeof pet);
     if (access == REC_DELETED) snprintf(f->cmd_status, sizeof f->cmd_status, "removing %s from the flap", pet);
-    else snprintf(f->cmd_status, sizeof f->cmd_status, "sending %s %s", pet, access_name(access));
+    else snprintf(f->cmd_status, sizeof f->cmd_status, "sending %s %s", pet, flap_setting_access_name(access));
     publish(f, FLAP_PUB_LOCK, 0);
 }
 
@@ -2234,17 +2297,21 @@ void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms)
         snprintf(reason, sizeof reason, "timeout waiting for flap (%s)", flap_lock_name(f->pending_target));
         fail_cmd(f, reason, -1);
     }
-    if (f->probe.pending && now_ms >= f->probe.deadline_ms) {
+    // a request is of the session of its key: once the flap is in another one, its answer
+    // cannot come, so it is not waited for the full minute
+    bool gone = f->probe.pending && !flap_command_key_ready(f);
+    if (f->probe.pending && (gone || now_ms >= f->probe.deadline_ms)) {
+        const char *why = gone ? "failed: the session changed" : "failed: no answer from the flap";
         f->probe.pending = false;
-        flog(f, "STATE: no more answers logged");
+        flog(f, "STATE: %s", gone ? "the session changed, no answer to wait for" : "no more answers logged");
         if (f->curfew_resolve.pending) {
             f->curfew_resolve.pending = false;
-            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status, "failed: no answer from the flap");
+            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status, "%s", why);
             flog(f, "CURFEW KEY: %s", f->curfew_resolve.status);
         }
         if (f->curfew_read.pending) {
             f->curfew_read.pending = false;
-            snprintf(f->curfew_read.status, sizeof f->curfew_read.status, "failed: no answer from the flap");
+            snprintf(f->curfew_read.status, sizeof f->curfew_read.status, "%s", why);
         }
     }
     if (f->time_set.pending && now_ms >= f->time_set.deadline_ms) {
@@ -2266,6 +2333,9 @@ void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms)
     }
     if (f->curfew_write.queued && !flap_busy_briefly(f)) {
         flap_write_curfew_memory(f, f->curfew_write.entries, now_ms);
+    }
+    if (f->time_set.queued && !flap_busy_briefly(f)) {
+        flap_set_time(f, now_ms, 0);
     }
     if (f->curfew_chain.active) chain_tick(f, now_ms);
     schedule_tick(f, now_ms);
@@ -2361,12 +2431,6 @@ static void emit_pet(flap_t *f, flap_time_t t, flap_dir_t dir, int slot, const c
 static bool is_long_report(size_t n)
 {
     return n >= LONG_HEADER + LONG_RECORD + 1 && (n - LONG_HEADER - 1) % LONG_RECORD == 0;
-}
-
-static bool is_blank(const uint8_t number[FLAP_CHIP_LEN])
-{
-    static const uint8_t none[FLAP_CHIP_LEN];
-    return !memcmp(number, none, FLAP_CHIP_LEN);
 }
 
 static int slot_of_number(const flap_t *f, const uint8_t number[FLAP_CHIP_LEN])
@@ -2792,13 +2856,13 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
 {
     if (n < 12 || n > 127 || b[0] != 0x01) return;
     flap_session_t *s = learn_key(f, b, n, t);
-    if (f->probe.pending) probe_report(f, b, n, now_ms);
+    if (f->probe.pending) probe_report(f, b, n);
     if (list_report(f, b, n, now_ms, t)) return;
     if (f->list.step && now_ms >= f->list.shown_ms) {
         // the flap answers a reading with something else: tell what, at most every 5 s
         uint8_t p[REC_KEY_LEN] = { 0 };
         char text[160];
-        if (describe_report(f, b, n, p, text, sizeof text)) {
+        if (rec_describe_report(&f->st.records.key, b, n, p, text, sizeof text)) {
             f->list.shown_ms = now_ms + 5000;
             flog(f, "CHIPS: answer not understood, %s", text);
         }
@@ -2823,30 +2887,30 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         // echo of a setting from a passage
         if (type < 0 && rec_first_record(&f->learn, b, n) == REC_FIRST_OTHER) return;
         // learn_key made this session the active one; its byte 4 gives the length
-        if (b[4] == (uint8_t)((n - 2) ^ f->st.sessions[f->st.active].k[4])) handle_long_report(f, b, n, t);
+        if (b[4] == (uint8_t)((n - 2) ^ REC_KEY_AT(f->st.sessions[f->st.active].k, 4))) handle_long_report(f, b, n, t);
         return;
     }
     {
         // a report of a kind nothing above reads: kept for diagnosis, decoded right away if the
-        // key already reaches it, or later by replay_pending otherwise
+        // key already reaches it, or later by replay_kept otherwise
         unsigned i = remember(f, "data", b, n);
         if (f->st.records.key.valid && try_log(f, &f->st.records.key, &f->pending.frame[i], "")) {
             f->pending.logged[i] = true;
             return;
         }
     }
-    if (!s || b[4] != (uint8_t)((n - 2) ^ s->k[4])) return;
+    if (!s || b[4] != (uint8_t)((n - 2) ^ REC_KEY_AT(s->k, 4))) return;
     const uint8_t *k = s->k;
-    unsigned reg = ((b[6] ^ k[6]) << 8) | (b[7] ^ k[7]);
-    unsigned rlen = b[9] ^ k[9];
+    unsigned reg = ((b[6] ^ REC_KEY_AT(k, 6)) << 8) | (b[7] ^ REC_KEY_AT(k, 7));
+    unsigned rlen = b[9] ^ REC_KEY_AT(k, 9);
 
     // 24B movement trigger: remembered for the named pet frame that follows
     if (n == 24 && reg == 1024 && rlen == 13) {
-        unsigned hr = has_k(s, 11) ? (unsigned)(b[11] ^ k[11]) : 99;
-        unsigned mn = has_k(s, 12) ? (unsigned)(b[12] ^ k[12]) : 99;
+        unsigned hr = has_k(s, 11) ? (unsigned)(b[11] ^ REC_KEY_AT(k, 11)) : 99;
+        unsigned mn = has_k(s, 12) ? (unsigned)(b[12] ^ REC_KEY_AT(k, 12)) : 99;
         if (hr < 24 && mn < 60) snprintf(f->last24_time, sizeof f->last24_time, "%02u:%02u", hr, mn);
         else snprintf(f->last24_time, sizeof f->last24_time, "??:??");
-        f->last24_dir = has_k(s, 13) ? (b[13] ^ k[13]) : -1;
+        f->last24_dir = has_k(s, 13) ? (b[13] ^ REC_KEY_AT(k, 13)) : -1;
         return;
     }
 
@@ -2854,30 +2918,21 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
 
     // 12B lock mode (reg 36)
     if (n == 12 && reg == 36 && rlen == 1 && has_k(s, 10)) {
-        int code = b[10] ^ k[10];
+        int code = b[10] ^ REC_KEY_AT(k, 10);
         if (code < FLAP_LOCK_COUNT) {
             f->st.lock_mode = (int8_t)code;
             f->dirty = true;
             flog(f, "LOCK MODE -> %s (code %d)", flap_lock_name(code), code);
-            if (f->pending_target >= 0 && code != f->pending_target) {
-                char reason[80];
-                snprintf(reason, sizeof reason, "flap reported %s instead of %s",
-                         flap_lock_name(code), flap_lock_name(f->pending_target));
-                fail_cmd(f, reason, -1);
-                return;
-            }
-            f->pending_target = -1;
-            snprintf(f->cmd_status, sizeof f->cmd_status, "confirmed");
-            publish(f, FLAP_PUB_LOCK, 0);
+            lock_reported(f, code);
         }
         return;
     }
 
     // 14B/16B battery + clock (reg 33)
     if (reg == 33 && (rlen == 3 || rlen == 5) && n >= 13 && has_k(s, 10) && has_k(s, 11)) {
-        uint8_t adc = b[10] ^ k[10];
-        unsigned hr = b[11] ^ k[11];
-        unsigned mn = has_k(s, 12) ? (unsigned)((b[12] ^ k[12]) & 0x7F) : 0;
+        uint8_t adc = b[10] ^ REC_KEY_AT(k, 10);
+        unsigned hr = b[11] ^ REC_KEY_AT(k, 11);
+        unsigned mn = has_k(s, 12) ? (unsigned)((b[12] ^ REC_KEY_AT(k, 12)) & 0x7F) : 0;
         f->st.battery.valid = true;
         f->st.battery.adc = adc;
         f->st.battery_mv = 0;
@@ -2888,7 +2943,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         flog(f, "BATTERY %.2fV (%d%%, adc=%u) clock=%s", flap_battery_volts(f), flap_battery_pct(f),
              adc, f->st.battery.clock);
         if (rlen == 5 && n >= 16 && has_k(s, 13)) {
-            int code = b[13] ^ k[13];
+            int code = b[13] ^ REC_KEY_AT(k, 13);
             if (code < FLAP_LOCK_COUNT) {
                 f->st.lock_mode = (int8_t)code;
                 publish(f, FLAP_PUB_LOCK, 0);
@@ -2901,8 +2956,9 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
     // 17B curfew schedule (reg 519)
     if (n == 17 && reg == 519 && rlen == 6 &&
         has_k(s, 10) && has_k(s, 11) && has_k(s, 12) && has_k(s, 13)) {
-        uint8_t code = b[10] ^ k[10], fh = b[11] ^ k[11], fm = b[12] ^ k[12], th = b[13] ^ k[13];
-        uint8_t tm = has_k(s, 14) ? (b[14] ^ k[14]) : 0;
+        uint8_t code = b[10] ^ REC_KEY_AT(k, 10), fh = b[11] ^ REC_KEY_AT(k, 11);
+        uint8_t fm = b[12] ^ REC_KEY_AT(k, 12), th = b[13] ^ REC_KEY_AT(k, 13);
+        uint8_t tm = has_k(s, 14) ? (b[14] ^ REC_KEY_AT(k, 14)) : 0;
         if (fh < 24 && fm < 60 && th < 24 && tm < 60) {
             f->st.curfew.valid = true;
             f->st.curfew.state_code = code;
@@ -2917,7 +2973,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
 
     // 27B hourly curfew telemetry (reg 634)
     if (n == 27 && reg == 634 && rlen == 16 && has_k(s, 10)) {
-        f->st.flap_curfew = (b[10] ^ k[10]) == 0x02 ? FLAP_CURFEW_OPEN : FLAP_CURFEW_LOCKED;
+        f->st.flap_curfew = (b[10] ^ REC_KEY_AT(k, 10)) == 0x02 ? FLAP_CURFEW_OPEN : FLAP_CURFEW_LOCKED;
         f->dirty = true;
         publish(f, FLAP_PUB_ALL, 0);
         return;
@@ -2927,7 +2983,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
     if (n == 14 && reg >= 528 && (reg - 528) % 3 == 0 && rlen == 3) {
         unsigned slot = (reg - 528) / 3 + 1;
         if (slot > 255) return;
-        int dir_byte = f->last24_dir >= 0 ? f->last24_dir : has_k(s, 12) ? (b[12] ^ k[12]) : 0x61;
+        int dir_byte = f->last24_dir >= 0 ? f->last24_dir : has_k(s, 12) ? (b[12] ^ REC_KEY_AT(k, 12)) : 0x61;
         int low = dir_byte & 0x0F;
         flap_dir_t dir = FLAP_DIR_IN;
         if (low == 0 || low == 5) {
@@ -2951,7 +3007,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
 
     // 20B unknown pet exit (reg 621)
     if (n == 20 && reg == 621 && rlen == 9 && has_k(s, 10) && has_k(s, 11)) {
-        unsigned hr = b[10] ^ k[10], mn = b[11] ^ k[11];
+        unsigned hr = b[10] ^ REC_KEY_AT(k, 10), mn = b[11] ^ REC_KEY_AT(k, 11);
         if (hr < 24) {
             char ft[6];
             if (mn < 60) snprintf(ft, sizeof ft, "%02u:%02u", hr, mn);

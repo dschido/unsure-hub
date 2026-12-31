@@ -105,7 +105,7 @@ static void test_check_ins_reports_and_commands(void)
     const uint8_t command[] = { 0x01, 0x22, 0xa1, 0xb2, 0, 0, 0, 0, 0, 0, 0, 0 };
     const uint8_t ack[] = { 0x02, 0x11, 0x00 }, report[] = { 0x01, 0x12, 0xa1, 0xb2, 5, 6, 7 };
     const uint8_t data_ack[] = { 0x02, 0x23, 0x12, 0xff }, resync[] = { 0x0a, 0x13 };
-    const uint8_t unheard[18] = { 0x0e };
+    const uint8_t session[18] = { 0x0e }, unheard[4] = { 0x7f };
 
     EXPECT(from_flap(&l, DATA, online, sizeof online), LISTEN_FLAP, "online ");
     EXPECT(from_hub(&l, DATA, sleep, sizeof sleep), LISTEN_HUB, "txsleep ");
@@ -121,6 +121,7 @@ static void test_check_ins_reports_and_commands(void)
     CHECK(f.report && f.len == sizeof report && !memcmp(f.payload, report, f.len));
     EXPECT(from_hub(&l, DATA, data_ack, sizeof data_ack), LISTEN_HUB, "txack ");
     EXPECT(from_flap(&l, DATA, resync, sizeof resync), LISTEN_FLAP, "resync ");
+    EXPECT(from_hub(&l, DATA, session, sizeof session), LISTEN_HUB, "txsession ");
     EXPECT(from_hub(&l, DATA, unheard, sizeof unheard), LISTEN_HUB, "txunknown ");
 }
 

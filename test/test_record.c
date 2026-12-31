@@ -115,7 +115,7 @@ static void check_key(const rec_key_t *key)
     CHECK(key->valid && !memcmp(key->hdr, HDR, 2) && key->number == 0x0cea);
     CHECK(key->raw5 == (0x91 ^ stream(5)));
     for (int i = 4; i < REC_KEY_LEN; i++) {
-        if (i != 5) CHECK(key->k[i] == stream(i));
+        if (i != 5) CHECK(REC_KEY_AT(key->k, i) == stream(i));
     }
 }
 
@@ -211,7 +211,9 @@ static void test_partial_key_without_ack(void)
         CHECK(rec_partial_key(&l, &key));
         CHECK(key.valid && !memcmp(key.hdr, HDR, 2));
         const int known[] = { 4, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 };
-        for (unsigned i = 0; i < sizeof known / sizeof *known; i++) CHECK(key.k[known[i]] == stream(known[i]));
+        for (unsigned i = 0; i < sizeof known / sizeof *known; i++) {
+            CHECK(REC_KEY_AT(key.k, known[i]) == stream(known[i]));
+        }
         // the plain bytes 14..24 of the setting are then read right
         uint8_t p[REC_KEY_LEN];
         CHECK(rec_plain_command(&key, c.s, 25, p) == 25);
@@ -293,7 +295,7 @@ static void test_list_request_answer_and_ack(void)
 
     uint8_t expected[18], built[18];
     ack(expected, 0x11, 0x0184, UTC + 50);
-    rec_build_ack(&key, 0x0184, UTC + 50, built);
+    rec_build_ack_of(&key, 0x0184, UTC + 50, REC_SETTING, built);
     CHECK(built[1] == 0 && !memcmp(built + 2, expected + 2, 16));
     uint8_t p[18] = { [4] = 16, [5] = 0x91, [6] = 0x01, [8] = 0xf8, [9] = 0x0c, [14] = 0x11, [16] = 0xff };
     rec_pack_time(UTC + 60, p + 10);
@@ -309,11 +311,11 @@ static void test_list_request_answer_and_ack(void)
     CHECK(!rec_read_answer(&key, a, 38, 0x0cf9, &record) && !rec_read_answer(&key, a, 37, 0x0cf8, &record));
     uint8_t bare[19], q[19] = { [4] = 17, [5] = 0x91, [6] = 11, [9] = 0xfd, [10] = 0x0c, [15] = 0x11 };
     seal(bare, 19, q, false);
-    CHECK(rec_read_ack(&key, bare, 19, 0x0cfd) && !rec_read_ack(&key, bare, 19, 0x0cfc));
-    CHECK(!rec_read_ack(&key, bare, 18, 0x0cfd) && !rec_read_ack(&key, a, 38, 0x0cf8));
+    CHECK(rec_read_ack_of(&key, bare, 19, 0x0cfd, REC_SETTING) && !rec_read_ack_of(&key, bare, 19, 0x0cfc, REC_SETTING));
+    CHECK(!rec_read_ack_of(&key, bare, 18, 0x0cfd, REC_SETTING) && !rec_read_ack_of(&key, a, 38, 0x0cf8, REC_SETTING));
     q[15] = 0x01;       // acknowledges a request, not a setting
     seal(bare, 19, q, false);
-    CHECK(!rec_read_ack(&key, bare, 19, 0x0cfd));
+    CHECK(!rec_read_ack_of(&key, bare, 19, 0x0cfd, REC_SETTING));
     CHECK(rec_report_type(&key, a, 38) == 0x00);
     CHECK(rec_report_type(&key, c.r, 69) == 0x11);
 
@@ -440,7 +442,7 @@ static void test_other_types_and_time_command(void)
                                                               [10] = 0x0c, [15] = REC_TIME };
     seal(answer, sizeof answer, a, false);
     CHECK(rec_read_ack_of(&key, answer, sizeof answer, 0x0c0d, REC_TIME));
-    CHECK(!rec_read_ack_of(&key, answer, sizeof answer, 0x0c0d, 0x11) && !rec_read_ack(&key, answer, sizeof answer, 0x0c0d));
+    CHECK(!rec_read_ack_of(&key, answer, sizeof answer, 0x0c0d, 0x11) && !rec_read_ack_of(&key, answer, sizeof answer, 0x0c0d, REC_SETTING));
     CHECK(!rec_read_ack_of(&key, answer, sizeof answer, 0x0c0e, REC_TIME));
 
     // a real curfew write: one window of each entry, built then placed as docs/PROTOCOL.md's
@@ -566,7 +568,7 @@ static void test_solve_further_from_a_curfew(void)
     CHECK(!memcmp(key.hdr, HDR, 2));
     CHECK(key.raw5 == (uint8_t)(0x91 ^ stream(5)));
     for (int i = 4; i <= 57; i++) {
-        if (i != 5) CHECK(key.k[i] == stream(i));
+        if (i != 5) CHECK(REC_KEY_AT(key.k, i) == stream(i));
     }
     CHECK(key.number == 0x0cea);
 
@@ -575,7 +577,7 @@ static void test_solve_further_from_a_curfew(void)
     ack(a, 0x0d, 0x0ceb, at + 7);    // TYPE_STATUS, private to record.c
     CHECK(rec_solve_further(s, 59, at + 3, r, 60, at + 5, a, 18, at + 7, &key2, NULL));
     for (int i = 4; i <= 57; i++) {
-        if (i != 5) CHECK(key2.k[i] == stream(i));
+        if (i != 5) CHECK(REC_KEY_AT(key2.k, i) == stream(i));
     }
 }
 
@@ -604,7 +606,7 @@ static void test_solve_further_accepts_a_longer_report(void)
     rec_deep_key_t key = { 0 };
     CHECK(rec_solve_further(s, 59, at + 3, r, 75, at + 5, a, 18, at + 7, &key, NULL));
     for (int i = 4; i <= 57; i++) {
-        if (i != 5) CHECK(key.k[i] == stream(i));
+        if (i != 5) CHECK(REC_KEY_AT(key.k, i) == stream(i));
     }
 }
 
@@ -663,16 +665,16 @@ static void test_read_curfew_from_a_report(void)
     uint8_t reach[4];
 
     // the command key alone (REC_KEY_LEN) finds the record but reaches none of its entries
-    uint8_t shallow[REC_KEY_LEN];
-    for (int i = 0; i < REC_KEY_LEN; i++) shallow[i] = stream(i);
+    uint8_t shallow[REC_KEY_BYTES];
+    for (int i = REC_KEY_FIRST; i < REC_KEY_LEN; i++) REC_KEY_AT(shallow, i) = stream(i);
     CHECK(rec_read_curfew(shallow, REC_KEY_LEN, raw, sizeof raw, got, reach));
     CHECK(reach[0] == 0 && reach[1] == 0 && reach[2] == 0 && reach[3] == 0);
 
     // a deep key reaching past the last entry reads every window back exactly (the hour only
     // exact)
-    uint8_t deep[80];
-    for (size_t i = 0; i < sizeof deep; i++) deep[i] = stream((int)i);
-    CHECK(rec_read_curfew(deep, sizeof deep, raw, sizeof raw, got, reach));
+    uint8_t deep[80 - REC_KEY_FIRST];
+    for (int i = REC_KEY_FIRST; i < 80; i++) REC_KEY_AT(deep, i) = stream(i);
+    CHECK(rec_read_curfew(deep, sizeof deep + REC_KEY_FIRST, raw, sizeof raw, got, reach));
     for (int i = 0; i < 4; i++) {
         CHECK(reach[i] == 9);
         CHECK(got[i].start_min == want[i].start_min && got[i].start_hour == want[i].start_hour);
@@ -720,10 +722,10 @@ static void test_extend_curfew_key_from_known_times(void)
 
     // a key reaching exactly to where the entries start (no gap) extends over all 36 of them
     rec_deep_key_t key = { .valid = 1, .reach = 35 };
-    for (int i = 0; i < 35; i++) key.k[i] = stream(i);
+    for (int i = REC_KEY_FIRST; i < 35; i++) REC_KEY_AT(key.k, i) = stream(i);
     CHECK(rec_extend_curfew_key(&key, raw, sizeof raw, want) == 36);
     CHECK(key.reach == 71);
-    for (int i = 35; i < 71; i++) CHECK(key.k[i] == stream(i));
+    for (int i = 35; i < 71; i++) CHECK(REC_KEY_AT(key.k, i) == stream(i));
 
     // run again: every byte is now already known, and agrees, so nothing new is added
     CHECK(rec_extend_curfew_key(&key, raw, sizeof raw, want) == 0);
@@ -738,12 +740,12 @@ static void test_extend_curfew_key_from_known_times(void)
     rec_deep_key_t invalid = { 0 };
     CHECK(rec_extend_curfew_key(&invalid, raw, sizeof raw, want) == 0);
     rec_deep_key_t gapped = { .valid = 1, .reach = 30 };
-    for (int i = 0; i < 30; i++) gapped.k[i] = stream(i);
+    for (int i = REC_KEY_FIRST; i < 30; i++) REC_KEY_AT(gapped.k, i) = stream(i);
     CHECK(rec_extend_curfew_key(&gapped, raw, sizeof raw, want) == 0);
 
     // the report falls short of a full extension: as many bytes as it still carries
     rec_deep_key_t short_key = { .valid = 1, .reach = 35 };
-    for (int i = 0; i < 35; i++) short_key.k[i] = stream(i);
+    for (int i = REC_KEY_FIRST; i < 35; i++) REC_KEY_AT(short_key.k, i) = stream(i);
     CHECK(rec_extend_curfew_key(&short_key, raw, 35 + 10, want) == 10);
     CHECK(short_key.reach == 45);
 
@@ -754,7 +756,7 @@ static void test_extend_curfew_key_from_known_times(void)
     uint8_t other_raw[40];
     for (size_t i = 0; i < sizeof other_raw; i++) other_raw[i] = (uint8_t)(other[i] ^ stream((int)i));
     rec_deep_key_t key2 = { .valid = 1, .reach = 35 };
-    for (int i = 0; i < 35; i++) key2.k[i] = stream(i);
+    for (int i = REC_KEY_FIRST; i < 35; i++) REC_KEY_AT(key2.k, i) = stream(i);
     CHECK(rec_extend_curfew_key(&key2, other_raw, sizeof other_raw, want) == 0);
 }
 
@@ -765,7 +767,7 @@ static void test_jump_curfew_key_from_known_times(void)
 {
     rec_key_t zero = { .valid = 1 };
     rec_key_t command_key = { .valid = 1, .hdr = { 0x12, 0x34 }, .raw5 = 0x99 };
-    for (int i = 0; i < REC_KEY_LEN; i++) command_key.k[i] = stream(i);
+    for (int i = REC_KEY_FIRST; i < REC_KEY_LEN; i++) REC_KEY_AT(command_key.k, i) = stream(i);
     rec_curfew_entry_t want[4] = {
         { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
         { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
@@ -791,15 +793,15 @@ static void test_jump_curfew_key_from_known_times(void)
     CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, want, UTC) == 36);
     CHECK(key.valid && key.hdr[0] == 0x12 && key.hdr[1] == 0x34 && key.raw5 == 0x99);
     CHECK(key.reach == 35);                      // the command key's, then the report's header
-    for (int i = 25; i < 35; i++) CHECK(key.k[i] == stream(i));
+    for (int i = 25; i < 35; i++) CHECK(REC_KEY_AT(key.k, i) == stream(i));
     CHECK(key.entries_at == 35 && key.entries_known == 36);
-    for (int i = 35; i < 71; i++) CHECK(key.k[i] == stream(i));
+    for (int i = 35; i < 71; i++) CHECK(REC_KEY_AT(key.k, i) == stream(i));
 
     // a key a capture solved one byte short of the command key's still gets the header
     rec_deep_key_t shorter = { .valid = 1, .hdr = { 0x12, 0x34 }, .raw5 = 0x99, .reach = REC_KEY_LEN - 1 };
     CHECK(rec_jump_curfew_key(&shorter, &command_key, raw, sizeof raw, want, UTC) == 36);
     CHECK(shorter.reach == 35);
-    for (int i = 4; i < 71; i++) CHECK(shorter.k[i] == stream(i));
+    for (int i = 4; i < 71; i++) CHECK(REC_KEY_AT(shorter.k, i) == stream(i));
 
     // run again: every byte is now already known, and agrees, so nothing new is added
     CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, want, UTC) == 0);
@@ -834,7 +836,7 @@ static void test_jump_curfew_key_from_known_times(void)
 
     // a different session starts the key fresh, discarding an unrelated earlier solve
     rec_key_t other_session = { .valid = 1, .hdr = { 0xaa, 0xbb } };
-    memcpy(other_session.k, command_key.k, REC_KEY_LEN);
+    memcpy(other_session.k, command_key.k, REC_KEY_BYTES);
     rec_deep_key_t stale = key;    // already solved for hdr 12 34
     CHECK(rec_jump_curfew_key(&stale, &other_session, raw, sizeof raw, want, UTC) == 36);
     CHECK(stale.hdr[0] == 0xaa && stale.hdr[1] == 0xbb);

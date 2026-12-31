@@ -27,12 +27,17 @@ void hub_clear_key(void);
 // is let through even while listening, over a few check-ins if need be, racing the other hub
 // for each rather than leaving listening mode.
 bool hub_queue_record(const uint8_t *frame, size_t n, bool background, bool readonly);
+// Queue 0x0e (a counter, 16 random bytes): opens a new SureNet session. The flap answers the
+// same, but this hub does not know the key of the session it opens -- every byte of the command
+// key and the deep key, however painstakingly learned for the current one, starts over. False
+// if a command is still waiting, or in listening mode.
+bool hub_queue_new_session(void);
 // Text log line, kept for the status page.
 void hub_log_str(const char *ev, const char *t);
 // flap.c's current command key, kept on hand so listen_frame can re-stamp a queued readonly
 // command's record number (rec_refresh_number) right before it goes out -- see
 // flap_record_number_used. k and number are undefined when valid is false.
-void hub_sync_key(const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid);
+void hub_sync_key(const uint8_t k[REC_KEY_BYTES], uint16_t number, bool valid);
 
 typedef struct {
     bool started;
@@ -63,8 +68,6 @@ void hub_set_listen_filter(const uint8_t addr[8]);
 // flap over without pairing. Kept across restarts.
 void hub_get_address(uint8_t out[8]);
 void hub_set_address(const uint8_t addr[8]);
-// The one built from the MAC of the chip, which hub_set_address replaces.
-void hub_default_address(uint8_t out[8]);
 
 // Arms the capture (capture.h) that freezes a setting reaching further than the command key.
 // Armed from the start of listening and rearmed on its own on a session change (main.c);
