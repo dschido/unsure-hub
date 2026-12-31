@@ -12,7 +12,10 @@
 #include "record.h"
 
 #define FLAP_MAX_PETS        8
-#define FLAP_MAX_SESSIONS    4
+// a session was seen to last well past the 20-60s once feared (3+ minutes with no rotation
+// in idle listening); kept at twice the old value anyway, as cheap insurance against a
+// faster-rotating session evicting one still being learnt (flap_session_t is ~40 bytes)
+#define FLAP_MAX_SESSIONS    8
 #define FLAP_NAME_LEN        32
 #define FLAP_KEY_LEN         27
 #define FLAP_DEDUP_SLOTS     32
@@ -24,7 +27,11 @@
 #define FLAP_LIST_STEP_MS    45000     // longest wait for the next record
 #define FLAP_LIST_RETRY_MS   600000    // after a reading which got no answer
 #define FLAP_LIST_TRIES      3
-#define FLAP_STATE_VERSION   2
+// bumped for FLAP_MAX_SESSIONS 4 -> 8: sessions[] sits before every other field, so this
+// shifts the whole saved layout rather than just growing it at the end -- flap_state_size_ok's
+// size check alone would already reject an old blob, but the version bump is this codebase's
+// usual signal for an incompatible layout
+#define FLAP_STATE_VERSION   3
 // long reports (38, 69... bytes): see "Long reports" in docs/PROTOCOL.md
 #define FLAP_LONG_RECORDS    2      // records decoded in one report
 #define FLAP_CHIP_LEN        6
