@@ -2377,12 +2377,26 @@ static int slot_of_number(const flap_t *f, const uint8_t number[FLAP_CHIP_LEN])
     return 0;
 }
 
-bool flap_passage_number(const flap_t *f, const flap_passage_t *p, uint8_t number[FLAP_CHIP_LEN])
+static bool decode_passage_number(const flap_chip_key_t *k, const flap_passage_t *p,
+                                  uint8_t number[FLAP_CHIP_LEN])
 {
-    const flap_chip_key_t *k = &f->st.chip_key;
     if (memcmp(k->hdr, p->hdr, 2) || !(k->known & BIT_(p->pos))) return false;
     for (int i = 0; i < FLAP_CHIP_LEN; i++) number[i] = p->chip[i] ^ k->key[p->pos][i];
     return true;
+}
+
+bool flap_passage_number(const flap_t *f, const flap_passage_t *p, uint8_t number[FLAP_CHIP_LEN])
+{
+    if (p->number_known) {
+        memcpy(number, p->number, FLAP_CHIP_LEN);
+        return true;
+    }
+    return decode_passage_number(&f->st.chip_key, p, number);
+}
+
+static void remember_passage_number(const flap_t *f, flap_passage_t *p)
+{
+    if (decode_passage_number(&f->st.chip_key, p, p->number)) p->number_known = true;
 }
 
 int flap_passage_slot(const flap_t *f, const flap_passage_t *p)
@@ -2581,6 +2595,10 @@ static bool set_chip_key(flap_t *f, const uint8_t *hdr, unsigned pos, const uint
     }
     memcpy(k->key[pos], key, FLAP_CHIP_LEN);
     k->known |= BIT_(pos);
+    for (int i = 0; i < FLAP_PASSAGES; i++) {
+        flap_passage_t *p = &f->passages[i];
+        if (p->id && p->pos == pos && !memcmp(p->hdr, hdr, 2)) remember_passage_number(f, p);
+    }
     f->dirty = true;
     flog(f, "Chip numbers of record %u can now be read", pos + 1u);
     return true;
@@ -2727,6 +2745,7 @@ static void handle_long_report(flap_t *f, const uint8_t *b, size_t n, flap_time_
         } else {
             learnt = learn_second_key(f, p, b + LONG_HEADER + 19, first_way);
         }
+        remember_passage_number(f, p);
         if (learnt) {
             // the passages received just before the key was found, oldest first
             for (uint32_t age = FLAP_PASSAGES - 1; age > 0; age--) {

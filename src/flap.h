@@ -129,8 +129,8 @@ typedef struct {
 
 // A record of a long report is encrypted: with the key of a session, a chip and a
 // direction keep the same bytes at a given position in the report. The key of the chip
-// bytes is found by the hub; a direction it cannot read is told by the user. All of it
-// only holds for one session.
+// bytes is found by the hub; a direction it cannot read is told by the user. The raw
+// bytes only hold for one session; a decoded chip number stays valid after it changes.
 typedef struct {
     uint8_t hdr[2];         // session of the values
     uint8_t out_known;      // bit pos set = out[pos] is known
@@ -145,7 +145,9 @@ typedef struct {
     uint8_t stamp[6];       // counter and time of the flap, encrypted: identify the record
     uint8_t code[2];        // direction bytes
     uint8_t chip[FLAP_CHIP_LEN];
+    uint8_t number[FLAP_CHIP_LEN];  // decoded once known, retained across session changes
     char time[9];           // reception, local "HH:MM:SS"
+    bool number_known;
     bool applied;           // already moved its pet
     bool dir_read;          // the command key read its direction: no calibration is used
     int8_t dir;             // then as flap_passage_dir, -1 for a record without a chip

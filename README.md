@@ -59,13 +59,16 @@ No cloud account, no official SureFlap Hub, no companion server, no TLS hacks, a
 
 ### 1. Flash the ESP32-C5 over USB
 
-With [PlatformIO](https://platformio.org/), from the project folder (on Windows use PowerShell or CMD, not Git Bash):
+With [PlatformIO](https://platformio.org/), from the project folder (on Windows use PowerShell or CMD, not Git Bash), upload the web pages to SPIFFS and then flash the firmware:
 
 ```bash
+pio run -t uploadfs
 pio run -t upload -t monitor
 ```
 
-Or with ESP-IDF 5.5: `idf.py set-target esp32c5 && idf.py build flash monitor`.
+The filesystem upload is needed on first setup and whenever files in `data/` change. A firmware-only upload does not update the web pages.
+
+Or with ESP-IDF 5.5: `idf.py set-target esp32c5 && idf.py build flash monitor` (the SPIFFS partition must also be flashed separately).
 
 ### 2. Configure the Hub
 
@@ -308,7 +311,7 @@ See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the full IEEE 802.15.4 / MiWi han
 
 ## Development
 
-The web pages are in `data/` (HTML, CSS and JavaScript). They are built into the firmware, so an update, USB or OTA, always installs matching pages. `{{NAME}}` markers are replaced by `src/web_ui.c`; the status page reads `/api/status`, and `/api/log` while its debug log is open. That log keeps the latest lines in memory (`src/debug_log.c`); reading it needs no password, so no line may carry a key. A new web file must be listed in both `src/CMakeLists.txt` and `platformio.ini`.
+The web pages are in `data/` (HTML, CSS and JavaScript) and live in their own SPIFFS partition. PlatformIO uploads them with `pio run -t uploadfs`; firmware uploads do not include them. `{{NAME}}` markers are replaced by `src/web_ui.c`; the status page reads `/api/status`, and `/api/log` while its debug log is open. That log keeps the latest lines in memory (`src/debug_log.c`); reading it needs no password, so no line may carry a key.
 
 The protocol logic (`src/flap.c`), the records (`src/record.c`) and the reading of the frames in listening mode (`src/listen.c`) are tested on the host:
 

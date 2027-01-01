@@ -1089,6 +1089,26 @@ static void test_chip_key_follows_the_session_and_survives_reboots(void)
     other_session = false;
 }
 
+static void test_recent_passage_numbers_survive_session_rotation(void)
+{
+    flap_t f = make_numbered();
+    send_one(&f, 1, LUNA, 0x60, 0);
+    send_one(&f, 2, BLANK, 0x62, 1000);
+    CHECK(flap_passage_slot(&f, &f.passages[0]) == 1);
+    CHECK(flap_passage_slot(&f, &f.passages[1]) == FLAP_NOT_A_PET);
+
+    other_session = true;
+    send_one(&f, 3, MILO, 0x60, 2000);
+    CHECK(flap_passage_slot(&f, newest(&f)) == 0);
+    send_one(&f, 4, BLANK, 0x62, 3000);
+    other_session = false;
+
+    CHECK(flap_passage_slot(&f, &f.passages[0]) == 1);
+    CHECK(flap_passage_slot(&f, &f.passages[1]) == FLAP_NOT_A_PET);
+    CHECK(flap_passage_slot(&f, &f.passages[2]) == 2);
+    CHECK(flap_passage_slot(&f, &f.passages[3]) == FLAP_NOT_A_PET);
+}
+
 static flap_t make_unnumbered(const char *country)
 {
     flap_t f = make(false, false);
@@ -2572,6 +2592,7 @@ int main(void)
     test_chip_key_recovers_from_an_unusual_order();
     test_chip_key_moves_the_pets_seen_just_before();
     test_chip_key_follows_the_session_and_survives_reboots();
+    test_recent_passage_numbers_survive_session_rotation();
     test_countries_and_chip_lists();
     test_chips_discovered_without_configuration();
     test_discovery_with_one_pet_waits_for_the_blank_to_stand_out();
