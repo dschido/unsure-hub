@@ -145,6 +145,10 @@ function showCurfew(s, ready) {
     document.getElementById('curfew-note').hidden = false;
 }
 
+// <input type=time> needs a zero-padded hour too, or the browser drops the value.
+const timeValue = t => t
+    ? `${String(t.hour).padStart(2, '0')}:${String(t.minute).padStart(2, '0')}` : '';
+
 // The curfew of a flap using records, read and written directly in its own memory
 // (rec_read_curfew, rec_build_curfew): the table is both the display of the last reading and
 // the form of what to write. verified[i] (curfew_write.verified) is whether window i would be
@@ -164,11 +168,8 @@ function showCurfewMemory(s) {
     if (shownMemory !== JSON.stringify(windows)) {
         shownMemory = JSON.stringify(windows);
         windows.forEach((w, i) => {
-            // <input type=time> needs a zero-padded hour too, or the browser drops the value
-            form.elements[`ws${i}`].value = w?.start
-                ? `${String(w.start.hour).padStart(2, '0')}:${String(w.start.minute).padStart(2, '0')}` : '';
-            form.elements[`we${i}`].value = w?.end
-                ? `${String(w.end.hour).padStart(2, '0')}:${String(w.end.minute).padStart(2, '0')}` : '';
+            form.elements[`ws${i}`].value = timeValue(w?.start);
+            form.elements[`we${i}`].value = timeValue(w?.end);
             form.elements[`wo${i}`].checked = !!w?.on;
         });
     }
@@ -260,10 +261,31 @@ function showLock(s, ready) {
 }
 
 // The session of the flap, and the state of its register key where one is expected.
-function sessionText(session, records) {
-    if (!session) return 'waiting for the flap';
+// Where each byte of the key comes from (origin, one letter per byte, see web_ui.c): s = learnt
+// from the frames of the session, c = from the command key, d = from the deep key; a capital =
+// not known yet, the command key or the deep key would give it.
+const KEY_ORIGINS = { s: 'learnt from the frames of the session', c: 'from the command key',
+                      d: 'from the deep key', C: 'not known yet, the command key gives it',
+                      D: 'not known yet, the deep key gives it', '?': 'not used' };
+
+function showSession(session, records) {
+    const el = document.getElementById('session');
+    if (!session) return setText('session', 'waiting for the flap');
     const state = session.verified ? 'key verified' : records ? '' : 'key not verified yet';
-    return [`${session.id}${state ? ' - ' + state : ''}`, `key ${session.key}`].join(', ');
+    const bytes = [];
+    // the key from frame byte 4 on, two hex digits and one origin letter per byte
+    for (let i = 0; i < session.key.length; i += 2) {
+        const origin = session.origin?.[i / 2] ?? '?';
+        const b = document.createElement('span');
+        b.className = origin === '?' ? 'key-unused' : origin === origin.toUpperCase() ? 'key-missing key-' + origin.toLowerCase() : 'key-' + origin;
+        b.title = KEY_ORIGINS[origin];
+        b.textContent = session.key.slice(i, i + 2);
+        bytes.push(b);
+    }
+    const key = document.createElement('span');
+    key.className = 'key-bytes';
+    key.append(...bytes.flatMap((b, i) => i ? [' ', b] : [b]));
+    el.replaceChildren(`${session.id}${state ? ' - ' + state : ''}, key `, key);
 }
 
 // A flap using records only takes commands while the key of its session is known.
@@ -442,7 +464,7 @@ function showStatus(s) {
     showListening(s);
     setText('firmware', s.firmware);
     setText('time', s.time ?? 'waiting for NTP');
-    setText('session', sessionText(s.session, s.command_key));
+    showSession(s.session, s.command_key);
     setText('flap-clock', flapClockText(s.flap_clock, s.command_key));
     setText('command-key', commandKeyText(s.command_key, s.session, s.capture, s.listening));
     setText('command-status', s.command_status);
@@ -503,11 +525,40 @@ function keepLines(log) {
 
 const keptLines = () => Array.from(kept.values(), logLine);
 
-function saveLog() {
-    const file = new Blob([keptLines().join('\n') + '\n'], {type: 'text/plain'});
-    const link = element('a', {href: URL.createObjectURL(file), download: 'unsure-hub-log.txt'});
+function saveText(lines, filename) {
+    const file = new Blob([lines.join('\n') + '\n'], {type: 'text/plain'});
+    const link = element('a', {href: URL.createObjectURL(file), download: filename});
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);    // after the download started
+}
+
+// Sets the tags never kept, then reads the list back, since the hub puts the default one back
+// for an empty field.
+async function saveFilter(url, field, refresh) {
+    try {
+        const response = await fetch(url, {method: 'POST',
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: 'routine=' + encodeURIComponent(field.value)});
+        if (!response.ok) throw new Error(response.status);
+    } catch (e) {
+        alert('The tags could not be saved.');
+        return;
+    }
+    field.blur();    // else the read-back leaves what was typed in
+    refresh();
+}
+
+// Empties a ring of the hub, once confirmed. False if it was not.
+async function clearRing(url, what) {
+    if (!confirm(`Clear the ${what}? Save it first to keep it.`)) return false;
+    try {
+        const response = await fetch(url, {method: 'POST'});
+        if (!response.ok) throw new Error(response.status);
+    } catch (e) {
+        alert(`The ${what} could not be cleared.`);
+        return false;
+    }
+    return true;
 }
 
 const debug = document.getElementById('debug');
@@ -543,34 +594,11 @@ async function refreshLog() {
     }
 }
 
-// The tags the log never keeps. Read back right after, since the hub puts the default list
-// back for an empty field.
-async function filterLog() {
-    try {
-        const response = await fetch('/log/filter', {method: 'POST',
-            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-            body: 'routine=' + encodeURIComponent(logRoutineField.value)});
-        if (!response.ok) throw new Error(response.status);
-    } catch (e) {
-        alert('The tags could not be saved.');
-        return;
-    }
-    logRoutineField.blur();    // else the read-back leaves what was typed in
-    refreshLog();
-}
-
 // A frame built under heap pressure on the hub can come back with a field missing (seen: "tag"
 // absent) rather than the whole request failing: never let one bad entry break the display or
 // the save.
 function rawdumpLine(f) {
     return `${f.time ?? '--:--:--'}  ${f.role ?? '?'}  ${(f.tag ?? '?').padEnd(10)}  ${f.hex ?? ''}`;
-}
-
-function saveRawdump() {
-    const file = new Blob([lastRawdump.map(rawdumpLine).join('\n') + '\n'], {type: 'text/plain'});
-    const link = element('a', {href: URL.createObjectURL(file), download: 'unsure-hub-rawdump.txt'});
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 10000);    // after the download started
 }
 
 // The hub's own ring: unlike the log, nothing is kept across a fetch -- the last 100 is all
@@ -598,32 +626,9 @@ async function refreshRawdump() {
     }
 }
 
-// The tags the dump never keeps. Read back right after, since the hub puts the default list
-// back for an empty field.
-async function filterRawdump() {
-    try {
-        const response = await fetch('/rawdump/filter', {method: 'POST',
-            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-            body: 'routine=' + encodeURIComponent(routineField.value)});
-        if (!response.ok) throw new Error(response.status);
-    } catch (e) {
-        alert('The tags could not be saved.');
-        return;
-    }
-    routineField.blur();    // else the read-back leaves what was typed in
-    refreshRawdump();
-}
-
 // Empties the ring of the hub, then what is shown: unlike the log, nothing else is kept here.
 async function clearRawdump() {
-    if (!confirm('Clear the raw dump? Save it first to keep it.')) return;
-    try {
-        const response = await fetch('/rawdump/clear', {method: 'POST'});
-        if (!response.ok) throw new Error(response.status);
-    } catch (e) {
-        alert('The raw dump could not be cleared.');
-        return;
-    }
+    if (!await clearRing('/rawdump/clear', 'raw dump')) return;
     dumpClearings++;
     lastRawdump = [];
     setText('rawdump', 'Nothing yet');
@@ -632,14 +637,7 @@ async function clearRawdump() {
 
 // Empties the log of the hub, then the lines kept here: else the next request brings them back.
 async function clearLog() {
-    if (!confirm('Clear the log? Save it first to keep it.')) return;
-    try {
-        const response = await fetch('/log/clear', {method: 'POST'});
-        if (!response.ok) throw new Error(response.status);
-    } catch (e) {
-        alert('The log could not be cleared.');
-        return;
-    }
+    if (!await clearRing('/log/clear', 'log')) return;
     clearings++;
     kept.clear();
     lastBoot = null;    // the lines cleared before they were received are not missed ones
@@ -651,8 +649,11 @@ debug.addEventListener('toggle', refreshLog);
 debug.addEventListener('toggle', refreshRawdump);
 logSection.addEventListener('toggle', refreshLog);
 rawdumpSection.addEventListener('toggle', refreshRawdump);
-document.getElementById('save-log').addEventListener('click', saveLog);
-document.getElementById('save-rawdump').addEventListener('click', saveRawdump);
+document.getElementById('save-log').addEventListener('click', () => saveText(keptLines(), 'unsure-hub-log.txt'));
+document.getElementById('save-rawdump').addEventListener('click',
+    () => saveText(lastRawdump.map(rawdumpLine), 'unsure-hub-rawdump.txt'));
+const filterRawdump = () => saveFilter('/rawdump/filter', routineField, refreshRawdump);
+const filterLog = () => saveFilter('/log/filter', logRoutineField, refreshLog);
 document.getElementById('clear-rawdump').addEventListener('click', clearRawdump);
 document.getElementById('filter-rawdump').addEventListener('click', filterRawdump);
 routineField.addEventListener('keydown', event => {

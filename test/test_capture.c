@@ -111,16 +111,6 @@ static void test_a_long_frame_is_kept_whole_up_to_the_limit(void)
     CHECK(!memcmp(c.frames[0].bytes, long_frame, CAPTURE_FRAME_MAX));
 }
 
-static void test_clear_stops_and_empties_it(void)
-{
-    capture_t c;
-    capture_arm(&c);
-    capture_add(&c, "txcmd ", FRAME, sizeof FRAME, 1);
-    capture_clear(&c);
-    CHECK(!c.armed);
-    CHECK(c.count == 0);
-}
-
 int main(void)
 {
     test_nothing_kept_before_arming();
@@ -131,7 +121,6 @@ int main(void)
     test_arming_again_clears_the_previous_capture();
     test_a_session_change_restarts_the_capture();
     test_a_long_frame_is_kept_whole_up_to_the_limit();
-    test_clear_stops_and_empties_it();
     printf("OK\n");
     return 0;
 }

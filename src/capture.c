@@ -9,11 +9,6 @@ void capture_arm(capture_t *c)
     c->armed = true;
 }
 
-void capture_clear(capture_t *c)
-{
-    memset(c, 0, sizeof *c);
-}
-
 // The tags of listen.c carry a trailing space, meant for the log. A command of the other hub
 // and the acknowledgement of a report are both "txcmd " (the acknowledgement is itself a short
 // command, sent the same way): the length tells them apart later. "txcmd-ack " is only the

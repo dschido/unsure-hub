@@ -266,12 +266,6 @@ static void json_flush(json_stream_t *js)
     }
 }
 
-static void add_opt_string(cJSON *o, const char *key, const char *value)
-{
-    if (value && value[0]) cJSON_AddStringToObject(o, key, value);
-    else cJSON_AddNullToObject(o, key);
-}
-
 static void add_hhmm(cJSON *o, const char *key, unsigned minutes)
 {
     char text[6];
@@ -305,16 +299,49 @@ static void add_frame_hex(cJSON *o, const char *key, const uint8_t *bytes, size_
     cJSON_AddStringToObject(o, key, text);
 }
 
-// Like add_frame_hex, but for a key not every byte of which is known yet: "??" for one that
-// is not, bit i of known standing for byte i.
-static void add_masked_hex(cJSON *o, const char *key, const uint8_t *bytes, size_t n, uint32_t known)
+static bool same_session(const uint8_t a[2], const uint8_t b[2])
 {
-    char text[2 * CAPTURE_FRAME_MAX + 1] = "";
-    for (size_t i = 0; i < n && i < CAPTURE_FRAME_MAX; i++) {
-        if (known & (1u << i)) snprintf(text + 2 * i, 3, "%02x", bytes[i]);
-        else memcpy(text + 2 * i, "??", 2);
+    return a[0] == b[0] && a[1] == b[1];
+}
+
+// The keystream of a session from frame byte 4 (REC_KEY_FIRST) up to where the deep key can go
+// (REC_DEEP_KEY_LEN), as hex ("??" for a byte not known) with, per byte, where it comes from: s
+// the session's own learning, c the command key, d the deep key, the last two of the same
+// session. A capital stands for a byte not known yet, which that key will give (the command key
+// reaches REC_KEY_LEN, the deep key the rest); ? for byte 5, which no key has: it is not
+// enciphered (rec_key_t's own raw5).
+static void add_session_key(cJSON *o, const flap_t *f, const flap_session_t *session)
+{
+    const rec_key_t *command = &f->st.records.key;
+    bool from_command = command->valid && same_session(command->hdr, session->hdr);
+    uint8_t key[REC_DEEP_KEY_BYTES];
+    char origin[REC_DEEP_KEY_BYTES + 1];
+    for (size_t j = 0; j < REC_DEEP_KEY_BYTES; j++) {
+        size_t i = j + REC_KEY_FIRST;    // frame byte
+        if (i < FLAP_KEY_LEN && session->known >> i & 1) {
+            key[j] = session->k[j];
+            origin[j] = 's';
+        } else if (i == 5) {
+            origin[j] = '?';
+        } else if (from_command && i < REC_KEY_LEN) {
+            key[j] = REC_KEY_AT(command->k, i);
+            origin[j] = 'c';
+        } else if (rec_deep_covers(&f->st.records.deep, session->hdr, i)) {
+            key[j] = REC_KEY_AT(f->st.records.deep.k, i);
+            origin[j] = 'd';
+        } else {
+            origin[j] = i < REC_KEY_LEN ? 'C' : 'D';
+        }
     }
-    cJSON_AddStringToObject(o, key, text);
+    origin[REC_DEEP_KEY_BYTES] = '\0';
+    char text[2 * REC_DEEP_KEY_BYTES + 1];
+    for (size_t j = 0; j < REC_DEEP_KEY_BYTES; j++) {
+        if (origin[j] == '?' || (origin[j] >= 'A' && origin[j] <= 'Z')) memcpy(text + 2 * j, "??", 2);
+        else snprintf(text + 2 * j, 3, "%02x", key[j]);
+    }
+    text[2 * REC_DEEP_KEY_BYTES] = '\0';
+    cJSON_AddStringToObject(o, "key", text);
+    cJSON_AddStringToObject(o, "origin", origin);
 }
 
 // The frames frozen by a capture armed on the listening page: a command of a hub, the report
@@ -352,7 +379,7 @@ static void add_listening(cJSON *o)
     char text[24];
     uint8_t a[8], standard[8];
     hub_get_address(a);
-    hub_default_address(standard);
+    cfg_default_address(standard);
     format_address(text, a);
     cJSON_AddStringToObject(o, "hub_address", text);
     cJSON_AddBoolToObject(o, "hub_address_default", !memcmp(a, standard, 8));
@@ -388,7 +415,7 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
     cJSON *heap = cJSON_AddObjectToObject(o, "heap");
     cJSON_AddNumberToObject(heap, "free", esp_get_free_heap_size());
     cJSON_AddNumberToObject(heap, "lowest", esp_get_minimum_free_heap_size());
-    add_opt_string(o, "time", s->time_valid ? s->time : NULL);
+    bridge_add_opt_string(o, "time", s->time_valid ? s->time : NULL);
     cJSON_AddStringToObject(o, "mqtt", !g_cfg.mqtt_host[0] ? "not_configured"
                                        : s->mqtt_connected ? "connected" : "disconnected");
     json_flush(js);
@@ -399,30 +426,7 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
         cJSON *so = cJSON_AddObjectToObject(o, "session");
         cJSON_AddStringToObject(so, "id", id);
         cJSON_AddBoolToObject(so, "verified", session->verified);
-        // filled in further, past what the session's own passive learning reached, from
-        // whatever the command key or a deep key already know of the very same per-session
-        // keystream: byte 5 excluded, not part of it for a record (rec_key_t's own raw5)
-        uint8_t key_shown[FLAP_KEY_LEN];
-        uint32_t known_shown = session->known;
-        memcpy(key_shown, session->k, sizeof key_shown);
-        const rec_key_t *rkey = &f->st.records.key;
-        if (rkey->valid && rkey->hdr[0] == session->hdr[0] && rkey->hdr[1] == session->hdr[1]) {
-            for (size_t i = 4; i < REC_KEY_LEN && i < FLAP_KEY_LEN; i++) {
-                if (i != 5 && !(known_shown & (1u << i))) {
-                    key_shown[i] = rkey->k[i];
-                    known_shown |= (uint32_t)1u << i;
-                }
-            }
-        }
-        if (f->deep.key.valid && f->deep.key.hdr[0] == session->hdr[0] && f->deep.key.hdr[1] == session->hdr[1]) {
-            for (size_t i = 4; i < f->deep.key.reach && i < FLAP_KEY_LEN; i++) {
-                if (i != 5 && !(known_shown & (1u << i))) {
-                    key_shown[i] = f->deep.key.k[i];
-                    known_shown |= (uint32_t)1u << i;
-                }
-            }
-        }
-        add_masked_hex(so, "key", key_shown, FLAP_KEY_LEN, known_shown);
+        add_session_key(so, f, session);
     } else {
         cJSON_AddNullToObject(o, "session");
     }
@@ -434,14 +438,14 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
         cJSON *command_key = cJSON_AddObjectToObject(o, "command_key");
         cJSON_AddStringToObject(command_key, "session", id);
         cJSON_AddBoolToObject(command_key, "ready", flap_command_key_ready(f));
-        // bytes 4 to REC_KEY_LEN-1 of the keystream itself, for diagnosis (0..3 and 5 unused)
-        add_frame_hex(command_key, "key", key->k + 4, REC_KEY_LEN - 4);
+        // the keystream itself, from frame byte 4, for diagnosis
+        add_frame_hex(command_key, "key", key->k, sizeof key->k);
     } else {
         cJSON_AddNullToObject(o, "command_key");
     }
     json_flush(js);
-    add_opt_string(o, "chip_reading", f->list.status);
-    add_opt_string(o, "time_set", f->time_set.status);
+    bridge_add_opt_string(o, "chip_reading", f->list.status);
+    bridge_add_opt_string(o, "time_set", f->time_set.status);
     if (f->record_clock.flap_utc) {
         // the time of the latest report of the flap, and how far it is from the hub when heard
         char when[24];
@@ -456,7 +460,7 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
         cJSON_AddNullToObject(o, "record_clock");
     }
     cJSON *clock = cJSON_AddObjectToObject(o, "flap_clock");
-    add_opt_string(clock, "synced_at", f->clock.synced ? f->clock.synced_at : NULL);
+    bridge_add_opt_string(clock, "synced_at", f->clock.synced ? f->clock.synced_at : NULL);
     cJSON_AddBoolToObject(clock, "key_proven", flap_key_proven(f));
     cJSON_AddStringToObject(o, "lock_mode", flap_lock_name(flap_reported_lock(f)));
     cJSON_AddStringToObject(o, "flap_mode", flap_lock_name(f->st.lock_mode));
@@ -516,13 +520,13 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
         cJSON_AddNullToObject(o, "curfew_memory");
     }
     json_flush(js);
-    add_opt_string(o, "curfew_read_status", f->curfew_read.status);
-    add_opt_string(o, "curfew_resolve_status", f->curfew_resolve.status);
+    bridge_add_opt_string(o, "curfew_read_status", f->curfew_read.status);
+    bridge_add_opt_string(o, "curfew_resolve_status", f->curfew_resolve.status);
     // whether writing window i now would use its real keystream, not a guess (flap.h)
     cJSON *write = cJSON_AddObjectToObject(o, "curfew_write");
     cJSON *verified = cJSON_AddArrayToObject(write, "verified");
     for (int i = 0; i < 4; i++) cJSON_AddItemToArray(verified, cJSON_CreateBool(flap_curfew_entry_verified(f, i)));
-    add_opt_string(write, "status", f->curfew_write.status);
+    bridge_add_opt_string(write, "status", f->curfew_write.status);
     json_flush(js);
     if (f->st.battery.valid) {
         cJSON *battery = cJSON_AddObjectToObject(o, "battery");
@@ -533,7 +537,7 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
     }
     char event[80] = "";
     if (f->st.has_event) flap_format_event(f, &f->st.last_event, event, sizeof event);
-    add_opt_string(o, "last_event", event);
+    bridge_add_opt_string(o, "last_event", event);
     json_flush(js);
     cJSON *pets = cJSON_AddArrayToObject(o, "pets");
     for (int i = 0; i < FLAP_MAX_PETS; i++) {
@@ -546,9 +550,9 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
         cJSON_AddStringToObject(pet, "location", flap_location_name(f->st.location[i]));
         char chip[FLAP_CHIP_TEXT] = "";
         if (f->cfg.numbered & (1u << i)) flap_format_chip(f->cfg.numbers[i], chip);
-        add_opt_string(pet, "chip", chip);
+        bridge_add_opt_string(pet, "chip", chip);
         int access = flap_pet_access(f, i + 1);
-        add_opt_string(pet, "access", access < 0 ? NULL : flap_access_name(access));
+        bridge_add_opt_string(pet, "access", access < 0 ? NULL : flap_access_name(access));
         cJSON_AddItemToArray(pets, pet);
     }
     json_flush(js);
@@ -708,22 +712,26 @@ static esp_err_t rawdump_get(httpd_req_t *r)
     return httpd_resp_send_chunk(r, NULL, 0);
 }
 
+static esp_err_t no_content(httpd_req_t *r)
+{
+    httpd_resp_set_status(r, "204 No Content");
+    return httpd_resp_send(r, NULL, 0);
+}
+
 // Empties the dump.
 static esp_err_t rawdump_clear_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     hub_rawdump_clear();
-    httpd_resp_set_status(r, "204 No Content");
-    return httpd_resp_send(r, NULL, 0);
+    return no_content(r);
 }
 
 // Empties the log; the page then empties the lines it kept.
 static esp_err_t log_clear_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     debug_log_clear();
-    httpd_resp_set_status(r, "204 No Content");
-    return httpd_resp_send(r, NULL, 0);
+    return no_content(r);
 }
 
 static esp_err_t config_get(httpd_req_t *r);
@@ -784,6 +792,22 @@ static void url_decode(const char *src, size_t len, char *dst, size_t max_len)
         }
     }
     dst[i] = '\0';
+}
+
+// Reads a whole form into body. False if its size is unexpected or it cannot be read.
+static bool read_form(httpd_req_t *r, char *body, size_t size)
+{
+    if (r->content_len == 0 || r->content_len >= size) return false;
+    size_t got = 0;
+    int timeouts = 0;
+    while (got < r->content_len) {
+        int k = httpd_req_recv(r, body + got, r->content_len - got);
+        if (k == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
+        if (k <= 0) return false;
+        got += (size_t)k;
+    }
+    body[got] = '\0';
+    return true;
 }
 
 // Returns false if the field is absent. Too long values are reported through *too_long.
@@ -898,19 +922,11 @@ static esp_err_t config_post(httpd_req_t *r)
         free(n);
         return httpd_resp_send_500(r);
     }
-    size_t got = 0;
-    int timeouts = 0;
-    while (got < r->content_len) {
-        int k = httpd_req_recv(r, body + got, r->content_len - got);
-        if (k == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
-        if (k <= 0) {
-            free(body);
-            free(n);
-            return ESP_FAIL;
-        }
-        got += (size_t)k;
+    if (!read_form(r, body, r->content_len + 1)) {
+        free(body);
+        free(n);
+        return ESP_FAIL;
     }
-    body[got] = '\0';
     *n = g_cfg;
     const char *error = parse_config(body, n);
     free(body);
@@ -938,20 +954,6 @@ static esp_err_t restart_post(httpd_req_t *r)
 
 // ---- calibration of the passages (station mode only) ----
 
-// Reads a short form into body. False if its size is unexpected or it cannot be read.
-static bool read_form(httpd_req_t *r, char *body, size_t size)
-{
-    if (r->content_len == 0 || r->content_len >= size) return false;
-    size_t got = 0;
-    while (got < r->content_len) {
-        int k = httpd_req_recv(r, body + got, r->content_len - got);
-        if (k <= 0) return false;
-        got += (size_t)k;
-    }
-    body[got] = '\0';
-    return true;
-}
-
 static esp_err_t back_to_status(httpd_req_t *r)
 {
     httpd_resp_set_status(r, "303 See Other");
@@ -963,7 +965,7 @@ static esp_err_t back_to_status(httpd_req_t *r)
 // (a number read from the flap) to add its pet.
 static esp_err_t pet_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     char body[192], slot_text[4] = "", chip[24] = "", name[FLAP_NAME_LEN] = "";
     bool too_long = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
@@ -986,7 +988,7 @@ static esp_err_t pet_post(httpd_req_t *r)
 // "not-in" (read outside, it did not come in).
 static esp_err_t passage_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     char body[128];
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
     char id_text[12] = "", action[8] = "";
@@ -1013,7 +1015,7 @@ static esp_err_t passage_post(httpd_req_t *r)
 // Form field: inside or outside, the button pressed; its value is the pet slot.
 static esp_err_t location_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     char body[32], slot_text[4] = "";
     bool too_long = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
@@ -1039,32 +1041,7 @@ static esp_err_t location_post(httpd_req_t *r)
 // its pet from the flap; pet = a slot, with access = an access name chosen in its list; or the
 // replay = hex, a capture's bytes sent to the flap untouched (debug); or the
 // curfew form: its times lock_at and unlock_at, with curfew = "on" or "off" when that button was
-// pressed. The other curfew windows of the form, w1l, w1u, w2l, w2u, w3l and w3u (both empty =
-// not used), as the text of flap_set_curfew_extra. False if the form has none, or they are not
-// times.
-static bool windows_of_form(const char *body, char *spec, size_t size, bool *too_long, bool *valid)
-{
-    char first[8];
-    spec[0] = '\0';
-    *valid = true;
-    if (!form_get(body, "w1l", first, sizeof first, too_long)) return false;
-    for (int i = 1; i <= FLAP_CURFEW_EXTRA; i++) {
-        char key[4] = { 'w', (char)('0' + i), 'l', 0 }, lo[8] = "", hi[8] = "";
-        form_get(body, key, lo, sizeof lo, too_long);
-        key[2] = 'u';
-        form_get(body, key, hi, sizeof hi, too_long);
-        if (i > 1) strlcat(spec, ",", size);
-        if (lo[0] || hi[0]) {
-            strlcat(spec, lo, size);
-            strlcat(spec, "-", size);
-            strlcat(spec, hi, size);
-        }
-    }
-    flap_cfg_t probe;
-    *valid = !*too_long && flap_parse_curfew_extra(spec, &probe);
-    return true;
-}
-
+// pressed.
 // The four curfew entries of a form, named <sp>0.."s"/"e"/"o"i (times HH:MM, on "on" or
 // absent): used for both "resolve" (rsN/reN/roN) and "write" (wsN/weN/woN). False if a time is
 // not HH:MM.
@@ -1102,7 +1079,7 @@ static bool decode_hex(const char *hex, uint8_t *out, size_t cap, size_t *n)
 
 static esp_err_t command_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     char body[160], value[16] = "", unlock_at[8] = "", hex[128] = "";
     bool too_long = false, ok = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
@@ -1111,6 +1088,8 @@ static esp_err_t command_post(httpd_req_t *r)
         if ((ok = mode >= 0)) bridge_set_lock(mode);
     } else if (form_get(body, "chips", value, sizeof value, &too_long)) {
         if ((ok = !strcmp(value, "read"))) bridge_read_chips();
+    } else if (form_get(body, "session", value, sizeof value, &too_long)) {
+        if ((ok = !strcmp(value, "new"))) bridge_request_new_session();
     } else if (form_get(body, "curfew_memory", value, sizeof value, &too_long)) {
         if (!strcmp(value, "read")) { ok = true; bridge_request_state(REC_CURFEW); }
         else if (!strcmp(value, "resolve") || !strcmp(value, "write") || !strcmp(value, "chain")) {
@@ -1149,17 +1128,10 @@ static esp_err_t command_post(httpd_req_t *r)
         if (!value[0] && !unlock_at[0]) lo = hi = 0;
         else if (!flap_parse_hhmm(value, &lo) || !flap_parse_hhmm(unlock_at, &hi))
             return message(r, "400 Bad Request", "Invalid request", "Curfew times must be HH:MM.", 0);
-        // the other windows come with the times, from the same table
-        char spec[40];
-        bool windows_valid;
-        bool windows = windows_of_form(body, spec, sizeof spec, &too_long, &windows_valid);
-        if (!windows_valid)
-            return message(r, "400 Bad Request", "Invalid request", "Curfew windows must be HH:MM to HH:MM.", 0);
         bool pressed = form_get(body, "curfew", value, sizeof value, &too_long);
         bool on = pressed && !strcmp(value, "on");
         if ((ok = !pressed || on || !strcmp(value, "off"))) {
             // saving the times, or turning the curfew on, also writes them into the flap
-            if (windows) bridge_set_curfew_extra(spec);
             bridge_set_curfew_times(lo, hi, !pressed || on);
             if (pressed) bridge_set_curfew(on);
         }
@@ -1185,44 +1157,39 @@ static esp_err_t command_post(httpd_req_t *r)
 
 // Form fields: action = "on" or "off" (listening); filter = an address, or "all" to show every hub in
 // the log; use = an address to take as that of this hub, or "default" for the one of the chip.
-// Sets the tags the log of the page never keeps; the serial console keeps every line either way.
-static esp_err_t log_filter_post(httpd_req_t *r)
+// Saves the comma-separated list of tags of a form into field, a setting of size bytes.
+static esp_err_t save_tags(httpd_req_t *r, char *field, size_t size)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     char body[768], value[sizeof g_cfg.log_routine] = "";
     bool too_long = false;
     if (!read_form(r, body, sizeof body))
         return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
-    if (!form_get(body, "routine", value, sizeof value, &too_long) || too_long)
+    if (!form_get(body, "routine", value, size, &too_long) || too_long)
         return message(r, "400 Bad Request", "Invalid request", "The list of tags is too long.", 0);
-    strlcpy(g_cfg.log_routine, value, sizeof g_cfg.log_routine);
+    strlcpy(field, value, size);
     cfg_sanitize(&g_cfg);
     cfg_save();
-    httpd_resp_set_status(r, "204 No Content");
-    return httpd_resp_send(r, NULL, 0);
+    return no_content(r);
+}
+
+// Sets the tags the log of the page never keeps; the serial console keeps every line either way.
+static esp_err_t log_filter_post(httpd_req_t *r)
+{
+    return save_tags(r, g_cfg.log_routine, sizeof g_cfg.log_routine);
 }
 
 // Sets the tags the dump never keeps, as tag_is_routine reads them. An empty list puts the
 // default one back, so what is kept stays the same across a restart (cfg_sanitize).
 static esp_err_t rawdump_filter_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
-    char body[768], value[sizeof g_cfg.rawdump_routine] = "";
-    bool too_long = false;
-    if (!read_form(r, body, sizeof body))
-        return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
-    if (!form_get(body, "routine", value, sizeof value, &too_long) || too_long)
-        return message(r, "400 Bad Request", "Invalid request", "The list of tags is too long.", 0);
-    strlcpy(g_cfg.rawdump_routine, value, sizeof g_cfg.rawdump_routine);
-    cfg_sanitize(&g_cfg);
-    cfg_save();
-    httpd_resp_set_status(r, "204 No Content");
-    return httpd_resp_send(r, NULL, 0);
+    _Static_assert(sizeof g_cfg.rawdump_routine <= sizeof g_cfg.log_routine, "save_tags holds either list");
+    return save_tags(r, g_cfg.rawdump_routine, sizeof g_cfg.rawdump_routine);
 }
 
 static esp_err_t listen_post(httpd_req_t *r)
 {
-    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    if (!same_origin(r)) return ESP_OK;
     char body[96], action[8] = "", value[24] = "";
     bool too_long = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
@@ -1232,7 +1199,7 @@ static esp_err_t listen_post(httpd_req_t *r)
         else if (!too_long && parse_eui64(value, a)) hub_set_listen_filter(a);
         else return message(r, "400 Bad Request", "Invalid request", "Choose a hub of the list.", 0);
     } else if (form_get(body, "use", value, sizeof value, &too_long)) {
-        if (!strcmp(value, "default")) hub_default_address(a);
+        if (!strcmp(value, "default")) cfg_default_address(a);
         else if (too_long || !parse_eui64(value, a)) return message(r, "400 Bad Request", "Invalid request", "The address must be 16 hex digits.", 0);
         hub_set_address(a);
     } else {
@@ -1256,13 +1223,13 @@ static esp_err_t portal_redirect(httpd_req_t *r, httpd_err_code_t error)
     return httpd_resp_sendstr(r, "Redirecting to the setup page");    // iOS ignores an empty response
 }
 
-static void start_server(void)
+void web_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
     // Silently dropped past this number, the last registered first: keep room above what
-    // start_server registers (5 common + 13 of a station), or a route answers 404.
+    // web_start registers (5 common + 13 of a station), or a route answers 404.
     cfg.max_uri_handlers = 24;
     // leave sockets (CONFIG_LWIP_MAX_SOCKETS) for the captive DNS and OTA
     if (s_ap_mode) cfg.max_open_sockets = 4;
@@ -1301,11 +1268,6 @@ static void start_server(void)
     }
 }
 
-void web_start(void)
-{
-    start_server();
-}
-
 void web_setup_portal(int timeout_sec)
 {
     ESP_LOGW(TAG, "Starting SoftAP '" HUB_AP_SSID "' on " AP_URL " (timeout=%ds)", timeout_sec);
@@ -1324,7 +1286,7 @@ void web_setup_portal(int timeout_sec)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
     ESP_ERROR_CHECK(esp_wifi_start());
-    start_server();
+    web_start();
     // the DHCP server already announces the hub as the DNS server (CONFIG_LWIP_DHCPS_ADD_DNS)
     esp_netif_ip_info_t ip;
     ESP_ERROR_CHECK(esp_netif_get_ip_info(netif, &ip));
